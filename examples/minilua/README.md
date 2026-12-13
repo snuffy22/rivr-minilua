@@ -117,20 +117,9 @@ records one execution per VM.
 | Rebuild addresses at less frequent uses | 35.295 ms | 34.577 ms | −2.04% |
 | Reuse stack slots across calls | 35.470 ms | 34.715 ms | −2.13% |
 
-Comparing call saves with eviction removed three stack stores and one
-reload from the common decode block. Rebuilding the destination address
-where needed freed a register for the prototype pointer, removing the
-last stack reload there. The VM still loads the code pointer from the
-prototype.
-
-Keeping the prototype in a register changed which values needed saving
-across calls. The allocator reserved one 8-byte slot per such value in
-`run`, raising the count from six to eight and the frame from 328 to
-344 bytes. No call needs more than three saves. Reusing slots across
-calls saves 40 bytes before alignment. With 8 bytes of padding the
-frame is now 312 bytes. Only the frame size and stack offsets changed
-in the assembly for `run`. The single timings cannot establish a speed
-change from slot reuse.
+The [compiler findings](#rivr-compiler-findings) explain the three
+changes to generated code. A single run per VM cannot isolate the
+timing effect of each change.
 
 For the last three rows, `perf stat` counted user-mode events over the whole
 process, including startup and teardown. The dispatch counters
@@ -150,3 +139,42 @@ Earlier untimed instrumentation counted 5,156,013 dispatches, 258,000
 tables and 16,000 resizes in each VM. C completed 668 collections and
 rivr completed 1,002. The timings measure the two runtimes together
 with their generated code.
+
+## rivr compiler findings
+
+MiniLua exposed three opportunities in the shared [register allocator](../../codegen/regalloc.cc).
+The assembly and frame sizes below are for x86-64 at `-O2`.
+
+1. **Compare saving across calls with eviction and spilling** (`056567cd`).
+   Linear scan considered saving a value around a call only after ruling
+   out eviction. It now compares all three costs, including the cost of
+   displacing other live values. This removed three stack stores and one
+   reload from the common bytecode decode block.
+   [callpressure.rv](../../tests/opt/callpressure.rv) checks that a rare
+   call in a loop does not force the input pointer onto the stack.
+2. **Recompute indexed addresses at less frequent uses** (`37f838e8`).
+   The destination address occupied a register in the loop header while
+   the VM reloaded its prototype pointer on every iteration. The
+   [x86 backend](../../codegen/x86/x86.h) now recognizes indexed `LEA` as
+   a pure calculation. When both inputs remain available and unchanged,
+   the allocator can rebuild the address at its uses and retry allocation
+   of the loop invariant. This removed the last stack reload. The VM still
+   reads the code pointer from the prototype. [make test-minilua](../../tests/minilua/run.sh)
+   checks that the common decode block has no stack accesses.
+3. **Reuse stack slots across calls** (`ed1d80c1`).
+   Keeping the prototype in a register changed which values needed saving
+   across calls. Reserving one 8-byte slot per value raised the count from
+   six to eight and the `run` frame from 328 to 344 bytes. No call needed
+   more than three saves. The allocator now reserves slots by peak demand
+   for each size and alignment. Five fewer slots saved 40 bytes before
+   alignment. With 8 bytes of padding the frame is 312 bytes. Only the
+   frame size and stack offsets changed in `run`.
+   [callslots.rv](../../tests/opt/callslots.rv) checks that two loops share
+   slots while simultaneous saves remain distinct.
+
+Cross-target testing also exposed a **PowerPC syscall correctness bug**
+(`056567cd`). Vector spills could use `r0` for an offset after the syscall
+number had been placed there. [Instruction selection](../../codegen/ppc/isel.cc)
+now keeps the number as an operand of the syscall. The
+[emitter](../../codegen/ppc/emit.cc) moves it into `r0` immediately before
+`sc`, after any spills.

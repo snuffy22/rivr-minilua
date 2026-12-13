@@ -48,6 +48,8 @@ pointer in a register. `make test-minilua` checks that the common decode
 block has no stack accesses. Values saved around separate calls reuse
 stack slots of the same size and alignment. MiniLua's `run` needs only
 three such slots, bringing its x86-64 frame down from 344 to 312 bytes.
+The [compiler findings](examples/minilua/README.md#rivr-compiler-findings)
+list the allocator changes and a PowerPC fix found during testing.
 
 ## Targets
 
