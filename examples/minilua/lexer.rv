@@ -1,0 +1,417 @@
+// rivr - MiniLua source lexer
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+import value;
+import std.string;
+import math;
+
+pub enum TokenKind {
+    Eof, Name, Number, Text,
+    And, Break, Do, Else, ElseIf, End, False, For, Function, If, In, Local,
+    Nil, Not, Or, Repeat, Return, Then, True, Until, While,
+    Plus, Minus, Star, Slash, Percent, Caret, Hash, Less, LessEq, Greater,
+    GreaterEq, Eq, NotEq, Assign, Dot, Concat, Ellipsis, Comma, Semi, Colon,
+    LParen, RParen, LBracket, RBracket, LBrace, RBrace,
+}
+
+pub struct Error {
+    *u8 message;
+    isize line;
+    Value detail;
+}
+
+pub struct Token {
+    TokenKind kind;
+    isize line;
+    Str bytes;
+    Value value;
+}
+
+pub struct Lexer {
+    Str source;
+    isize pos, line;
+    *Heap heap;
+    *Error error;
+}
+
+pub fn fail(*Error err, isize line, *u8 msg) {
+    if err.message == null {
+        err.line = line;
+        err.message = msg;
+    }
+}
+
+fn bool digit(u8 c) return c >= '0' && c <= '9';
+
+fn bool alpha(u8 c) return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+
+fn isize hex(u8 c) {
+    if (digit(c))
+        return (c - '0') as isize;
+    c |= 32;
+    if (c >= 'a' && c <= 'f')
+        return (c - 'a') as isize + 10;
+    -1
+}
+
+const [23]f64 POW10 = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+    1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+];
+
+fn f64 power10(i64 n) return if (n < countof(POW10)) POW10[n as isize] else pow(10.0, n as f64);
+
+pub fn f64, bool parse_number(Str bytes) {
+    bytes = bytes.trim();
+    isize i;
+    bool negative = bytes.at(i) == '-';
+    if (negative || bytes.at(i) == '+')
+        i += 1;
+    f64 value = 0.0;
+    if bytes.at(i) == '0' && (bytes.at(i + 1) | 32) == 'x' {
+        i += 2;
+        isize first = i;
+        for (; i < bytes.n && hex(bytes.p[i]) >= 0; i += 1)
+            value = value * 16.0 + hex(bytes.p[i]) as f64;
+        return if (negative) -value else value, i == bytes.n && i > first;
+    }
+
+    i64 scale;
+    u64 significand;
+    isize kept;
+    bool seen, fractional;
+    for (; i < bytes.n; i += 1) {
+        u8 c = bytes.p[i];
+        if c == '.' && !fractional {
+            fractional = true;
+            continue;
+        }
+        if (!digit(c))
+            break;
+        seen = true;
+        // Keep the significant prefix and adjust the decimal exponent.
+        if kept < 17 {
+            if (fractional)
+                scale -= 1;
+            if (kept > 0 || c != '0')
+                kept += 1;
+            significand = significand * 10 + (c - '0') as u64;
+        } else if !fractional {
+            scale += 1;
+        }
+    }
+    if (!seen)
+        return 0.0, false;
+
+    if (bytes.at(i) | 32) == 'e' {
+        i += 1;
+        bool down = bytes.at(i) == '-';
+        if (down || bytes.at(i) == '+')
+            i += 1;
+        isize first = i;
+        i64 exponent = 0, limit = max(bytes.n as i64, 1024) + 1024;
+        for (; digit(bytes.at(i)); i += 1) {
+            if (exponent <= (limit - 9) / 10)
+                exponent = exponent * 10 + (bytes.at(i) - '0') as i64;
+            else
+                exponent = limit;
+        }
+        if (i == first)
+            return 0.0, false;
+        scale += if (down) -exponent else exponent;
+    }
+    if (i != bytes.n)
+        return 0.0, false;
+    value = significand as f64;
+    if value != 0.0 {
+        if scale < -308 {
+            value /= 1e308;
+            scale = max(scale, -1024) + 308;
+        }
+        value = if (scale < 0) value / power10(-scale) else value * power10(min(scale, 1024));
+    }
+    return if (negative) -value else value, true;
+}
+
+struct Keyword {
+    *u8 name;
+    TokenKind kind;
+}
+
+const [21]Keyword KEYWORDS = [
+    { .name = "and", .kind = TokenKind.And }, { .name = "break", .kind = TokenKind.Break },
+    { .name = "do", .kind = TokenKind.Do }, { .name = "else", .kind = TokenKind.Else },
+    { .name = "elseif", .kind = TokenKind.ElseIf }, { .name = "end", .kind = TokenKind.End },
+    { .name = "false", .kind = TokenKind.False }, { .name = "for", .kind = TokenKind.For },
+    { .name = "function", .kind = TokenKind.Function }, { .name = "if", .kind = TokenKind.If },
+    { .name = "in", .kind = TokenKind.In }, { .name = "local", .kind = TokenKind.Local },
+    { .name = "nil", .kind = TokenKind.Nil }, { .name = "not", .kind = TokenKind.Not },
+    { .name = "or", .kind = TokenKind.Or }, { .name = "repeat", .kind = TokenKind.Repeat },
+    { .name = "return", .kind = TokenKind.Return }, { .name = "then", .kind = TokenKind.Then },
+    { .name = "true", .kind = TokenKind.True }, { .name = "until", .kind = TokenKind.Until },
+    { .name = "while", .kind = TokenKind.While },
+];
+
+fn TokenKind keyword(Str name) {
+    for (isize i = 0; i < countof(KEYWORDS); i += 1)
+        if (name.eq_c(KEYWORDS[i].name))
+            return KEYWORDS[i].kind;
+    TokenKind.Name
+}
+
+fn u8 peek(*Lexer l, isize ahead = 0) return l.source.at(l.pos + ahead);
+
+fn bool newline(u8 c) return c == '\n' || c == '\r';
+
+fn next_line(*Lexer l) {
+    u8 c = peek(l);
+    l.pos += 1;
+    if (newline(peek(l)) && peek(l) != c)
+        l.pos += 1;
+    l.line += 1;
+}
+
+fn isize bracket(*Lexer l, isize pos, u8 c) {
+    if (l.source.at(pos) != c)
+        return -1;
+    isize end = pos + 1;
+    while (l.source.at(end) == '=')
+        end += 1;
+    if (l.source.at(end) == c)
+        return end - pos - 1;
+    -1
+}
+
+fn Value long_text(*Lexer l, isize level, bool comment) {
+    isize line = l.line;
+    l.pos += level + 2;
+    if (newline(peek(l)))
+        next_line(l);
+    String out;
+    while l.pos < l.source.n {
+        u8 c = peek(l);
+        if c == ']' && bracket(l, l.pos, ']') == level {
+            l.pos += level + 2;
+            return if (comment) nil() else make_text(l.heap, out.view());
+        }
+        if newline(c) {
+            next_line(l);
+            c = '\n';
+        } else {
+            l.pos += 1;
+        }
+        if (!comment)
+            out.push(c);
+    }
+    fail(l.error, line, if (comment) "unfinished long comment" else "unfinished long string");
+    nil()
+}
+
+fn Value quoted(*Lexer l, u8 quote) {
+    String out;
+    isize line = l.line;
+    while l.pos < l.source.n && !newline(peek(l)) {
+        u8 c = peek(l);
+        l.pos += 1;
+        if (c == quote)
+            return make_text(l.heap, out.view());
+        if c == '\\' {
+            if (l.pos == l.source.n)
+                break;
+            c = peek(l);
+            if newline(c) {
+                next_line(l);
+                c = '\n';
+            } else if digit(c) {
+                isize n;
+                for (isize i = 0; i < 3 && digit(peek(l)); i += 1) {
+                    n = n * 10 + (peek(l) - '0') as isize;
+                    l.pos += 1;
+                }
+                if n > 255 {
+                    fail(l.error, l.line, "decimal escape exceeds 255");
+                    return nil();
+                }
+                c = n as u8;
+            } else {
+                l.pos += 1;
+                switch c {
+                case 'a':
+                    c = 7;
+                    break;
+                case 'b':
+                    c = 8;
+                    break;
+                case 'f':
+                    c = 12;
+                    break;
+                case 'n':
+                    c = '\n';
+                    break;
+                case 'r':
+                    c = '\r';
+                    break;
+                case 't':
+                    c = '\t';
+                    break;
+                case 'v':
+                    c = 11;
+                    break;
+                }
+            }
+        }
+        out.push(c);
+    }
+    fail(l.error, line, "unfinished quoted string");
+    nil()
+}
+
+pub fn Token lex(*Lexer l) {
+    while l.pos < l.source.n && l.error.message == null {
+        u8 c = peek(l);
+        if newline(c) {
+            next_line(l);
+        } else if c == ' ' || c == '\t' || c == 11 || c == 12 {
+            l.pos += 1;
+        } else if c == '-' && peek(l, 1) == '-' {
+            l.pos += 2;
+            isize level = bracket(l, l.pos, '[');
+            if (level >= 0)
+                long_text(l, level, true);
+            else
+                while (l.pos < l.source.n && !newline(peek(l)))
+                    l.pos += 1;
+        } else {
+            break;
+        }
+    }
+
+    Token t;
+    t.line = l.line;
+    if (l.pos == l.source.n || l.error.message != null || l.heap.oom)
+        return t;
+    isize first = l.pos;
+    u8 c = peek(l);
+    l.pos += 1;
+    if alpha(c) {
+        while (alpha(peek(l)) || digit(peek(l)))
+            l.pos += 1;
+        t.bytes = l.source.slice(first, l.pos);
+        t.kind = keyword(t.bytes);
+        return t;
+    }
+    if digit(c) || (c == '.' && digit(peek(l))) {
+        while (digit(peek(l)) || peek(l) == '.')
+            l.pos += 1;
+        if (peek(l) | 32) == 'e' {
+            l.pos += 1;
+            if (peek(l) == '+' || peek(l) == '-')
+                l.pos += 1;
+        }
+        while (alpha(peek(l)) || digit(peek(l)))
+            l.pos += 1;
+        f64 n, bool ok = parse_number(l.source.slice(first, l.pos));
+        if (!ok)
+            fail(l.error, t.line, "malformed number");
+        t.kind = TokenKind.Number;
+        t.value = number(n);
+        return t;
+    }
+    switch c {
+    case '"', '\'':
+        t.kind = TokenKind.Text;
+        t.value = quoted(l, c);
+        break;
+    case '[':
+        isize level = bracket(l, first, '[');
+        if level >= 0 {
+            l.pos = first;
+            t.kind = TokenKind.Text;
+            t.value = long_text(l, level, false);
+        } else {
+            t.kind = TokenKind.LBracket;
+        }
+        break;
+    case ']':
+        t.kind = TokenKind.RBracket;
+        break;
+    case '{':
+        t.kind = TokenKind.LBrace;
+        break;
+    case '}':
+        t.kind = TokenKind.RBrace;
+        break;
+    case '(':
+        t.kind = TokenKind.LParen;
+        break;
+    case ')':
+        t.kind = TokenKind.RParen;
+        break;
+    case ';':
+        t.kind = TokenKind.Semi;
+        break;
+    case ':':
+        t.kind = TokenKind.Colon;
+        break;
+    case ',':
+        t.kind = TokenKind.Comma;
+        break;
+    case '+':
+        t.kind = TokenKind.Plus;
+        break;
+    case '-':
+        t.kind = TokenKind.Minus;
+        break;
+    case '*':
+        t.kind = TokenKind.Star;
+        break;
+    case '/':
+        t.kind = TokenKind.Slash;
+        break;
+    case '%':
+        t.kind = TokenKind.Percent;
+        break;
+    case '^':
+        t.kind = TokenKind.Caret;
+        break;
+    case '#':
+        t.kind = TokenKind.Hash;
+        break;
+    case '.':
+        t.kind = TokenKind.Dot;
+        if peek(l) == '.' {
+            l.pos += 1;
+            t.kind = TokenKind.Concat;
+            if peek(l) == '.' {
+                l.pos += 1;
+                t.kind = TokenKind.Ellipsis;
+            }
+        }
+        break;
+    case '=', '~', '<', '>':
+        bool eq = peek(l) == '=';
+        l.pos += eq as isize;
+        switch c {
+        case '=':
+            t.kind = if (eq) TokenKind.Eq else TokenKind.Assign;
+            break;
+        case '<':
+            t.kind = if (eq) TokenKind.LessEq else TokenKind.Less;
+            break;
+        case '>':
+            t.kind = if (eq) TokenKind.GreaterEq else TokenKind.Greater;
+            break;
+        default:
+            t.kind = TokenKind.NotEq;
+            if (!eq)
+                fail(l.error, t.line, "expected ~=");
+            break;
+        }
+        break;
+    default:
+        fail(l.error, t.line, "unexpected byte in source");
+        break;
+    }
+    t
+}

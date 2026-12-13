@@ -31,6 +31,27 @@ test-all: build/rivr
 test-tools: build/rivr
 	tests/tools/run.sh
 
+# Stand-alone MiniLua source runner and Lua-level checks.
+MINILUA_TARGET ?=
+MINILUA_RUN ?=
+MINILUA := $(BUILD)/minilua$(if $(MINILUA_TARGET),-$(MINILUA_TARGET))
+MINILUA_SRC := $(wildcard examples/minilua/*.rv)
+MINILUA_LIB := $(shell find lib -name '*.rv' | sort)
+
+$(MINILUA): $(BUILD)/rivr $(MINILUA_SRC) $(MINILUA_LIB)
+	@mkdir -p $(dir $@)
+	ulimit -d $${RIVR_MEMLIMIT:-2097152} && timeout $${RIVR_TIMEOUT:-300} $< \
+		$(if $(MINILUA_TARGET),--target $(MINILUA_TARGET)) -O2 -ffp-contract=off -o $@ examples/minilua/main.rv
+
+minilua: $(MINILUA)
+
+test-minilua: $(MINILUA)
+	tests/minilua/run.sh $(MINILUA_RUN) $(MINILUA)
+
+bench-minilua: $(MINILUA)
+	ulimit -d $${RIVR_MEMLIMIT:-2097152} && timeout $${RIVR_TIMEOUT:-300} \
+		$(MINILUA_RUN) $(MINILUA) --time tests/minilua/bench.lua
+
 # the math library's errors in ulps against the host's libm (TARGET=i386: x87)
 ulp: build/rivr
 	tests/libm/ulp.sh
@@ -74,6 +95,6 @@ cross:
 clean:
 	rm -rf build tmp
 
-.PHONY: all test test-all test-tools ulp bench bench-deflate cross clean
+.PHONY: all test test-all test-tools minilua test-minilua bench-minilua ulp bench bench-deflate cross clean
 
 -include $(OBJ:.o=.d)

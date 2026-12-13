@@ -31,6 +31,13 @@ Licensed under the GNU General Public License, version 2 ([COPYING](COPYING)).
 - **Code generator (`codegen/`)**: shared instruction selection driver, linear-scan register allocator with splitting/coalescing/rematerialization, machine LICM/CSE, shrink-wrapping, sibling tail calls, CPU-model list scheduler, delay-slot filler, ELF/DWARF/unwinder emitter, and JIT (with gdb JIT debug registration).
 - **Standard library & tools (`lib/`, `tests/tools/`)**: freestanding Linux syscall runtime, memory/collections, `fmt`/`printf`, `regex`, `deflate`, `crypto`/`tls`, `net`/`http2`, `uring`, IEEE `math`, and 128 Unix utilities (`sh`, `awk`, `sed`, `grep`, `vi`, `rurl`, `ssh`, `tar`, `gzip`, `make`, …).
 
+## MiniLua script runner
+
+`make minilua` builds a standalone Lua 5.1 subset interpreter written in
+rivr. Run a source file with `build/minilua file.lua`. The
+[MiniLua example](examples/minilua/README.md) describes the language
+subset, tests and VM benchmark.
+
 ## Targets
 
 15 backend families for 33 targets (default: host target via `rivr --host-target`):

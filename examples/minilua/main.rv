@@ -1,0 +1,91 @@
+// rivr - stand-alone MiniLua file runner
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+import compiler;
+import lexer;
+import value;
+import vm;
+import std;
+import std.errno;
+import std.io;
+import std.string;
+import std.sys;
+
+fn bool read_source(*u8 file, *String source) {
+    i64 fd = open(file);
+    if (fd < 0)
+        return false;
+    defer close(fd);
+    [IO_STACK_BYTES]u8 buf;
+    while true {
+        i64 n = read(fd, &buf[0], sizeof(buf));
+        if (n == -EINTR)
+            continue;
+        if (n <= 0)
+            return n == 0;
+        source.append_bytes(&buf[0], n as isize);
+    }
+}
+
+fn i64 clock_ns() {
+    i64 sec, ns;
+    if (clock_gettime(CLOCK_MONOTONIC, &sec, &ns) < 0)
+        return -1;
+    sec * 1000000000 + ns
+}
+
+fn isize main(isize argc, **u8 argv) {
+    isize first = 1;
+    bool timed;
+    if first < argc && Str(argv[first]).eq_c("--time") {
+        timed = true;
+        first += 1;
+    }
+    if (first < argc && Str(argv[first]).eq_c("--"))
+        first += 1;
+    if first == argc {
+        fprintf(stderr, "usage: minilua [--time] [--] file.lua [args ...]\n");
+        return 2;
+    }
+
+    *u8 file = argv[first];
+    String source;
+    if !read_source(file, &source) {
+        fprintf(stderr, "%s: cannot read source\n", file);
+        return 1;
+    }
+    Heap heap;
+    defer sweep(&heap);
+    Error err;
+    *Proto proto = compile(&heap, source.view(), &err);
+    if proto == null {
+        if (err.message == null)
+            fail(&err, 1, "out of memory");
+        report(&err, file);
+        return 1;
+    }
+
+    VM vm;
+    if !prepare(&vm, &heap, proto, argc - first, &argv[first]) {
+        report(&vm.error, file);
+        return 1;
+    }
+    i64 start = if (timed) clock_ns() else -1;
+    isize initial_collections = heap.collections;
+    bool ok = run(&vm);
+    i64 end_ns = if (timed) clock_ns() else -1;
+    if !ok {
+        report(&vm.error, file);
+        return 1;
+    }
+    if timed {
+        if start < 0 || end_ns < start {
+            fprintf(stderr, "minilua: monotonic clock unavailable\n");
+            return 1;
+        }
+        fprintf(stderr, "VM: %d ns (%d collections)\n", end_ns - start,
+            heap.collections - initial_collections);
+    }
+    0
+}

@@ -1,0 +1,415 @@
+// rivr - MiniLua values, bytecode and heap
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+import std.string;
+import std.sys;
+import math;
+
+pub enum Kind { Nil, Boolean, Number, Text, Table, Closure, Native }
+pub enum ObjectKind { Text, Table, Cell, Closure, Proto }
+pub enum Native { Assert, Error, Type, ToNumber, ToString, Print, Next, Pairs, IPairs, INext,
+        RawGet, RawSet, Unpack, Collect }
+
+pub enum Op {
+    Constant, Nil, GetLocal, NewLocal, SetLocal, Clear, GetUp, SetUp,
+    GetGlobal, SetGlobal, Table, GetIndex, SetIndex, SetList, Closure,
+    Dup, Pop, Mark, Adjust, Method, Call, Vararg, Return,
+    Jump, JumpFalse, KeepFalse, KeepTrue, JumpNil,
+    ForPrep, ForTest,
+    Not, Neg, Len, Add, Sub, Mul, Div, Mod, Pow, Concat, Eq, Ne, Lt, Le, Gt, Ge,
+}
+
+pub struct Object {
+    *Object next, gray;
+    isize bytes;
+    ObjectKind kind;
+    bool marked;
+}
+
+pub union Payload {
+    bool boolean;
+    f64 num;
+    *Object obj;
+    Native native;
+}
+
+pub struct Value {
+    Kind kind;
+    Payload data;
+}
+
+pub struct Text {
+    Object header;
+    Str bytes;
+    u32 hash;
+}
+
+pub struct Entry {
+    Value key, value;
+    u32 hash;
+}
+
+pub struct Table {
+    Object header;
+    *Entry entries;
+    isize cap, used, live;
+}
+
+pub struct Cell {
+    Object header;
+    Value value;
+}
+
+pub struct Slot {
+    Value value;
+    *Cell cell;
+}
+
+pub struct Instruction {
+    Op op;
+    isize a, b, line;
+}
+
+pub struct Capture {
+    isize index;
+    bool local_slot;
+}
+
+pub struct Proto {
+    Object header;
+    *Instruction code;
+    *Value constants;
+    **Proto children;
+    *Capture captures;
+    isize code_count, constant_count, child_count, capture_count, params, slots;
+    bool vararg;
+}
+
+pub struct Closure {
+    Object header;
+    *Proto proto;
+    **Cell cells;
+}
+
+pub struct Heap {
+    *Object objects, gray;
+    isize bytes, threshold, collections;
+    bool oom;
+}
+
+pub fn Value nil() return {};
+
+pub fn Value number(f64 n) {
+    Value v = { .kind = Kind.Number };
+    v.data.num = n;
+    v
+}
+
+pub fn Value boolean(bool b) {
+    Value v = { .kind = Kind.Boolean };
+    v.data.boolean = b;
+    v
+}
+
+pub fn Value native_value(Native id) {
+    Value v = { .kind = Kind.Native };
+    v.data.native = id;
+    v
+}
+
+pub fn Value object_value(Kind kind, *Object obj) {
+    Value v = { .kind = kind };
+    v.data.obj = obj;
+    v
+}
+
+pub fn bool truth(Value v) return v.kind != Kind.Nil && (v.kind != Kind.Boolean || v.data.boolean);
+
+pub fn Str text_bytes(Value v) return (v.data.obj as *Text).bytes;
+
+pub fn bool equal(Value a, Value b) {
+    if (a.kind != b.kind)
+        return false;
+    switch a.kind {
+    case Kind.Nil:
+        return true;
+    case Kind.Boolean:
+        return a.data.boolean == b.data.boolean;
+    case Kind.Number:
+        return a.data.num == b.data.num;
+    case Kind.Text:
+        return a.data.obj == b.data.obj || text_bytes(a).eq(text_bytes(b));
+    case Kind.Native:
+        return a.data.native == b.data.native;
+    default:
+        return a.data.obj == b.data.obj;
+    }
+}
+
+pub fn *u8 heap_alloc(*Heap h, isize n, isize unit = 1) {
+    isize limit = (~0 as usize >> 1) as isize;
+    if n < 0 || unit <= 0 || n > (limit - h.bytes) / unit {
+        h.oom = true;
+        return null;
+    }
+    isize bytes = n * unit;
+    *u8 p = alloc(bytes as i64);
+    if p == null {
+        h.oom = true;
+        return null;
+    }
+    h.bytes += bytes;
+    p
+}
+
+fn heap_free(*Heap h, *u8 p, isize bytes) {
+    if p != null {
+        h.bytes -= bytes;
+        free(p);
+    }
+}
+
+pub fn *Object object_alloc(*Heap h, ObjectKind kind, isize bytes) {
+    *Object obj = heap_alloc(h, bytes) as *Object;
+    if obj != null {
+        mem_set(obj as *u8, 0, bytes);
+        obj.kind = kind;
+        obj.bytes = bytes;
+        obj.next = h.objects;
+        h.objects = obj;
+    }
+    obj
+}
+
+pub fn Value make_text(*Heap h, Str a, Str b = Str()) {
+    isize limit = (~0 as usize >> 1) as isize;
+    if a.n > limit - sizeof(Text) - b.n {
+        h.oom = true;
+        return nil();
+    }
+    *Text s = object_alloc(h, ObjectKind.Text, sizeof(Text) + a.n + b.n) as *Text;
+    if (s == null)
+        return nil();
+    *u8 p = &(s as *u8)[sizeof(Text)];
+    mem_move(p, a.p, a.n);
+    mem_move(&p[a.n], b.p, b.n);
+    isize n = a.n + b.n;
+    s.bytes = Str(p, n);
+
+    // FNV-1a (Fowler, Noll and Vo).
+    u32 hash = 2166136261;
+    for (isize i = 0; i < n; i += 1)
+        hash = (hash ^ p[i] as u32) * 16777619;
+    s.hash = hash;
+    object_value(Kind.Text, &s.header)
+}
+
+fn u32 mix(u32 x) {
+    // MurmurHash3's 32-bit finalizer (Austin Appleby).
+    x = (x ^ (x >> 16)) * 0x85ebca6b;
+    x = (x ^ (x >> 13)) * 0xc2b2ae35;
+    x ^ (x >> 16)
+}
+
+fn u32 key_hash(Value key) {
+    switch key.kind {
+    case Kind.Number:
+        u64 bits = bitcast(key.data.num);
+        if (key.data.num == 0.0)
+            return 0;
+        return mix((bits as u32) ^ ((bits >> 32) as u32));
+    case Kind.Text:
+        return (key.data.obj as *Text).hash;
+    case Kind.Boolean:
+        return mix(key.data.boolean as u32);
+    case Kind.Native:
+        return mix(key.data.native as u32);
+    default:
+        return mix((key.data.obj as usize >> 4) as u32);
+    }
+}
+
+fn *Entry find_entry(*Table t, Value key, u32 hash, bool insert) {
+    isize idx = (hash as usize & (t.cap - 1) as usize) as isize;
+    *Entry vacant;
+    while true {
+        *Entry e = &t.entries[idx];
+        if e.key.kind == Kind.Nil {
+            if (e.value.kind == Kind.Nil)
+                return if (vacant != null) vacant else e;
+            if (insert && vacant == null)
+                vacant = e;
+        } else if e.hash == hash && equal(e.key, key) {
+            return e;
+        }
+        idx = (idx + 1) & (t.cap - 1);
+    }
+}
+
+pub fn Value lookup(*Table t, Value key) {
+    if (t.cap == 0 || key.kind == Kind.Nil)
+        return nil();
+    *Entry e = find_entry(t, key, key_hash(key), false);
+    if (e.key.kind == Kind.Nil)
+        return nil();
+    e.value
+}
+
+fn bool rehash(*Heap h, *Table t, isize cap) {
+    *Entry entries = heap_alloc(h, cap, sizeof(Entry)) as *Entry;
+    if (entries == null)
+        return false;
+    *Entry old = t.entries;
+    isize old_cap = t.cap;
+    mem_set(entries as *u8, 0, cap * sizeof(Entry));
+    t.entries = entries;
+    t.cap = cap;
+    t.used = t.live;
+    for (isize i = 0; i < old_cap; i += 1)
+        if (old[i].key.kind != Kind.Nil)
+            *find_entry(t, old[i].key, old[i].hash, true) = old[i];
+    heap_free(h, old as *u8, old_cap * sizeof(Entry));
+    true
+}
+
+pub fn bool store(*Heap h, *Table t, Value key, Value v) {
+    if (key.kind == Kind.Nil || (key.kind == Kind.Number && isnan(key.data.num)))
+        return false;
+    u32 hash = key_hash(key);
+    *Entry e = if (t.cap == 0) null else find_entry(t, key, hash, true);
+    if v.kind == Kind.Nil {
+        if e != null && e.key.kind != Kind.Nil {
+            e.key = nil();
+            e.value = boolean(false);
+            t.live -= 1;
+        }
+        return true;
+    }
+    if e == null || e.key.kind == Kind.Nil {
+        if t.cap == 0 || t.used >= t.cap - t.cap / 4 {
+            isize cap = if (t.cap == 0) 8 else if (t.live < t.cap / 2) t.cap else t.cap * 2;
+            if (!rehash(h, t, cap))
+                return false;
+            e = find_entry(t, key, hash, true);
+        }
+        t.used += (e.value.kind == Kind.Nil) as isize;
+        t.live += 1;
+    }
+    *e = { .key = key, .value = v, .hash = hash };
+    true
+}
+
+pub fn isize next_index(*Table t, Value key) {
+    if (key.kind == Kind.Nil)
+        return 0;
+    if (t.cap == 0)
+        return -1;
+    *Entry e = find_entry(t, key, key_hash(key), false);
+    if (e.key.kind == Kind.Nil)
+        return -1;
+    (e as usize - t.entries as usize) as isize / sizeof(Entry) + 1
+}
+
+pub fn f64 table_len(*Table t) {
+    f64 lo = 0.0, hi = 1.0;
+    // Beyond 2^53 adjacent integers are no longer distinct.
+    while hi < 0x20000000000000 as f64 && lookup(t, number(hi)).kind != Kind.Nil {
+        lo = hi;
+        hi *= 2.0;
+    }
+    while hi - lo > 1.0 {
+        f64 mid = lo + floor((hi - lo) * 0.5);
+        if (lookup(t, number(mid)).kind == Kind.Nil)
+            hi = mid;
+        else
+            lo = mid;
+    }
+    lo
+}
+
+pub fn mark_object(*Heap h, *Object obj) {
+    if obj != null && !obj.marked {
+        obj.marked = true;
+        obj.gray = h.gray;
+        h.gray = obj;
+    }
+}
+
+pub fn mark_value(*Heap h, Value v) {
+    if (v.kind == Kind.Text || v.kind == Kind.Table || v.kind == Kind.Closure)
+        mark_object(h, v.data.obj);
+}
+
+fn trace(*Heap h) {
+    while h.gray != null {
+        *Object obj = h.gray;
+        h.gray = obj.gray;
+        switch obj.kind {
+        case ObjectKind.Text:
+            break;
+        case ObjectKind.Table:
+            *Table t = obj as *Table;
+            for (isize i = 0; i < t.cap; i += 1) {
+                if t.entries[i].key.kind != Kind.Nil {
+                    mark_value(h, t.entries[i].key);
+                    mark_value(h, t.entries[i].value);
+                }
+            }
+            break;
+        case ObjectKind.Cell:
+            mark_value(h, (obj as *Cell).value);
+            break;
+        case ObjectKind.Closure:
+            *Closure c = obj as *Closure;
+            mark_object(h, &c.proto.header);
+            for (isize i = 0; i < c.proto.capture_count; i += 1)
+                mark_object(h, &c.cells[i].header);
+            break;
+        case ObjectKind.Proto:
+            *Proto p = obj as *Proto;
+            for (isize i = 0; i < p.constant_count; i += 1)
+                mark_value(h, p.constants[i]);
+            for (isize i = 0; i < p.child_count; i += 1)
+                mark_object(h, &p.children[i].header);
+            break;
+        }
+    }
+}
+
+fn release(*Heap h, *Object obj) {
+    switch obj.kind {
+    case ObjectKind.Table:
+        *Table t = obj as *Table;
+        heap_free(h, t.entries as *u8, t.cap * sizeof(Entry));
+        break;
+    case ObjectKind.Proto:
+        *Proto p = obj as *Proto;
+        heap_free(h, p.code as *u8, p.code_count * sizeof(Instruction));
+        heap_free(h, p.constants as *u8, p.constant_count * sizeof(Value));
+        heap_free(h, p.children as *u8, p.child_count * sizeof(*Proto));
+        heap_free(h, p.captures as *u8, p.capture_count * sizeof(Capture));
+        break;
+    default:
+        break;
+    }
+    heap_free(h, obj as *u8, obj.bytes);
+}
+
+pub fn sweep(*Heap h) {
+    trace(h);
+    **Object link = &h.objects;
+    while *link != null {
+        *Object obj = *link;
+        if obj.marked {
+            obj.marked = false;
+            link = &obj.next;
+        } else {
+            *link = obj.next;
+            release(h, obj);
+        }
+    }
+    isize limit = (~0 as usize >> 1) as isize;
+    h.threshold = max(64 * 1024, min(h.bytes, limit / 2) * 2);
+    h.collections += 1;
+}

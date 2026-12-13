@@ -1,0 +1,749 @@
+// rivr - MiniLua bytecode compiler
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+import lexer;
+import value;
+import std.string;
+import std.vector;
+
+const isize MAX_NESTING = 200;
+
+struct Parser {
+    Lexer lexer;
+    Token current, ahead;
+    isize line, depth;
+}
+
+struct Local {
+    Str name;
+    isize index;
+}
+
+struct Loop {
+    isize first_slot, breaks;
+}
+
+struct Compiler {
+    *Parser parser;
+    *Compiler outer;
+    Vec<Loop> loops;
+    Vec<Instruction> code;
+    Vec<Value> constants;
+    Vec<*Proto> children;
+    Vec<Capture> captures;
+    Vec<Local> locals;
+    isize slots, params;
+    bool vararg;
+}
+
+enum ExprKind { Ready, Local, Up, Global, Index, Call, Vararg }
+
+struct Expr {
+    ExprKind kind;
+    isize index;
+}
+
+fn *Error error(*Compiler c) return c.parser.lexer.error;
+
+fn syntax(*Compiler c, *u8 msg) {
+    fail(error(c), c.parser.current.line, msg);
+}
+
+fn bool healthy(*Compiler c) return error(c).message == null && !c.parser.lexer.heap.oom;
+
+fn advance(*Compiler c) {
+    *Parser p = c.parser;
+    p.line = p.current.line;
+    p.current = p.ahead;
+    p.ahead = lex(&p.lexer);
+}
+
+fn TokenKind token(*Compiler c) return c.parser.current.kind;
+
+fn bool take(*Compiler c, TokenKind t) {
+    if (token(c) != t)
+        return false;
+    advance(c);
+    true
+}
+
+fn bool expect(*Compiler c, TokenKind t, *u8 msg) {
+    if (take(c, t))
+        return true;
+    syntax(c, msg);
+    false
+}
+
+fn Str name(*Compiler c) {
+    Str n = c.parser.current.bytes;
+    expect(c, TokenKind.Name, "expected name");
+    n
+}
+
+fn isize emit(*Compiler c, Op op, isize a = 0, isize b = 0) {
+    isize pc = c.code.len();
+    c.code.push({ .op = op, .a = a, .b = b, .line = c.parser.line });
+    pc
+}
+
+fn patch(*Compiler c, isize pc) {
+    c.code.at(pc).a = c.code.len();
+}
+
+fn isize constant(*Compiler c, Value v) {
+    isize i = c.constants.len();
+    c.constants.push(v);
+    i
+}
+
+fn isize key_constant(*Compiler c, Str key) {
+    constant(c, make_text(c.parser.lexer.heap, key))
+}
+
+fn isize declare(*Compiler c, Str n) {
+    isize slot = c.slots;
+    c.slots += 1;
+    Local local;
+    local.name = n;
+    local.index = slot;
+    c.locals.push(local);
+    slot
+}
+
+fn Expr resolve(*Compiler c, Str n) {
+    for (isize i = c.locals.len(); i > 0; i -= 1)
+        if (c.locals.at(i - 1).name.eq(n))
+            return { .kind = ExprKind.Local, .index = c.locals.at(i - 1).index };
+    if c.outer != null {
+        Expr outer = resolve(c.outer, n);
+        if outer.kind != ExprKind.Global {
+            bool local_slot = outer.kind == ExprKind.Local;
+            for (isize i = 0; i < c.captures.len(); i += 1) {
+                *Capture up = c.captures.at(i);
+                if (up.index == outer.index && up.local_slot == local_slot)
+                    return { .kind = ExprKind.Up, .index = i };
+            }
+            isize i = c.captures.len();
+            c.captures.push({ .index = outer.index, .local_slot = local_slot });
+            return { .kind = ExprKind.Up, .index = i };
+        }
+    }
+    { .kind = ExprKind.Global }
+}
+
+fn Expr variable(*Compiler c, Str n) {
+    Expr e = resolve(c, n);
+    if (e.kind == ExprKind.Global)
+        e.index = key_constant(c, n);
+    e
+}
+
+fn load(*Compiler c, Expr x, isize results = 1) {
+    switch x.kind {
+    case ExprKind.Local:
+        emit(c, Op.GetLocal, x.index);
+        break;
+    case ExprKind.Up:
+        emit(c, Op.GetUp, x.index);
+        break;
+    case ExprKind.Global:
+        emit(c, Op.GetGlobal, x.index);
+        break;
+    case ExprKind.Index:
+        emit(c, Op.GetIndex);
+        break;
+    case ExprKind.Call, ExprKind.Vararg:
+        c.code.at(x.index).b = results;
+        break;
+    default:
+        break;
+    }
+}
+
+fn save(*Compiler c, Expr x) {
+    switch x.kind {
+    case ExprKind.Local:
+        emit(c, Op.SetLocal, x.index);
+        break;
+    case ExprKind.Up:
+        emit(c, Op.SetUp, x.index);
+        break;
+    case ExprKind.Global:
+        emit(c, Op.SetGlobal, x.index);
+        break;
+    case ExprKind.Index:
+        emit(c, Op.GetLocal, x.index);
+        emit(c, Op.GetLocal, x.index + 1);
+        emit(c, Op.SetIndex, 1);
+        break;
+    default:
+        syntax(c, "expected assignment target");
+        break;
+    }
+}
+
+fn Expr hold_target(*Compiler c, Expr x) {
+    if x.kind == ExprKind.Index {
+        x.index = c.slots;
+        c.slots += 2;
+        emit(c, Op.NewLocal, x.index + 1);
+        emit(c, Op.NewLocal, x.index);
+    } else if x.kind != ExprKind.Local && x.kind != ExprKind.Up && x.kind != ExprKind.Global {
+        syntax(c, "expected assignment target");
+    }
+    x
+}
+
+fn bool enter(*Compiler c) {
+    if c.parser.depth >= MAX_NESTING {
+        syntax(c, "syntax nested too deeply");
+        return false;
+    }
+    c.parser.depth += 1;
+    true
+}
+
+fn expressions(*Compiler c, isize last_results = -1) {
+    Expr e = expression(c);
+    while healthy(c) && take(c, TokenKind.Comma) {
+        load(c, e);
+        e = expression(c);
+    }
+    load(c, e, last_results);
+}
+
+fn table(*Compiler c) {
+    emit(c, Op.Table);
+    isize index = 1;
+    while healthy(c) && token(c) != TokenKind.RBrace {
+        if take(c, TokenKind.LBracket) {
+            emit(c, Op.Dup);
+            load(c, expression(c));
+            expect(c, TokenKind.RBracket, "expected ]");
+            expect(c, TokenKind.Assign, "expected =");
+            load(c, expression(c));
+            emit(c, Op.SetIndex);
+        } else if token(c) == TokenKind.Name && c.parser.ahead.kind == TokenKind.Assign {
+            emit(c, Op.Dup);
+            emit(c, Op.Constant, key_constant(c, name(c)));
+            advance(c);
+            load(c, expression(c));
+            emit(c, Op.SetIndex);
+        } else {
+            emit(c, Op.Mark);
+            Expr e = expression(c);
+            bool last = token(c) == TokenKind.RBrace || ((token(c) == TokenKind.Comma ||
+                token(c) == TokenKind.Semi) && c.parser.ahead.kind == TokenKind.RBrace);
+            load(c, e, if (last) -1 else 1);
+            emit(c, Op.SetList, index);
+            index += 1;
+        }
+        if (!take(c, TokenKind.Comma) && !take(c, TokenKind.Semi))
+            break;
+    }
+    expect(c, TokenKind.RBrace, "expected }");
+}
+
+fn bool call_start(TokenKind t) return t == TokenKind.LParen || t == TokenKind.LBrace ||
+    t == TokenKind.Text;
+
+fn arguments(*Compiler c) {
+    if (token(c) == TokenKind.LParen && c.parser.line != c.parser.current.line)
+        syntax(c, "ambiguous call across a newline");
+    if take(c, TokenKind.LParen) {
+        if !take(c, TokenKind.RParen) {
+            expressions(c);
+            expect(c, TokenKind.RParen, "expected )");
+        }
+    } else if take(c, TokenKind.LBrace) {
+        table(c);
+    } else if token(c) == TokenKind.Text {
+        emit(c, Op.Constant, constant(c, c.parser.current.value));
+        advance(c);
+    } else {
+        syntax(c, "expected call arguments");
+    }
+}
+
+fn Expr prefix(*Compiler c) {
+    Expr e;
+    if token(c) == TokenKind.Name {
+        e = variable(c, name(c));
+    } else if take(c, TokenKind.LParen) {
+        load(c, expression(c));
+        expect(c, TokenKind.RParen, "expected )");
+    } else {
+        syntax(c, "expected expression");
+        return e;
+    }
+
+    while healthy(c) {
+        if take(c, TokenKind.Dot) {
+            load(c, e);
+            emit(c, Op.Constant, key_constant(c, name(c)));
+            e = { .kind = ExprKind.Index };
+        } else if take(c, TokenKind.LBracket) {
+            load(c, e);
+            load(c, expression(c));
+            expect(c, TokenKind.RBracket, "expected ]");
+            e = { .kind = ExprKind.Index };
+        } else if take(c, TokenKind.Colon) {
+            load(c, e);
+            emit(c, Op.Method, key_constant(c, name(c)));
+            arguments(c);
+            e = { .kind = ExprKind.Call, .index = emit(c, Op.Call, 0, 1) };
+        } else if call_start(token(c)) {
+            load(c, e);
+            emit(c, Op.Mark);
+            arguments(c);
+            e = { .kind = ExprKind.Call, .index = emit(c, Op.Call, 0, 1) };
+        } else {
+            break;
+        }
+    }
+    e
+}
+
+fn Expr atom(*Compiler c) {
+    Token t = c.parser.current;
+    switch t.kind {
+    case TokenKind.Number, TokenKind.Text:
+        advance(c);
+        emit(c, Op.Constant, constant(c, t.value));
+        break;
+    case TokenKind.Nil:
+        advance(c);
+        emit(c, Op.Nil);
+        break;
+    case TokenKind.True, TokenKind.False:
+        advance(c);
+        emit(c, Op.Constant, constant(c, boolean(t.kind == TokenKind.True)));
+        break;
+    case TokenKind.Function:
+        advance(c);
+        function_body(c, false);
+        break;
+    case TokenKind.LBrace:
+        advance(c);
+        table(c);
+        break;
+    case TokenKind.Ellipsis:
+        advance(c);
+        if (!c.vararg)
+            syntax(c, "cannot use ... in a non-vararg function");
+        return { .kind = ExprKind.Vararg, .index = emit(c, Op.Vararg, 0, 1) };
+    default:
+        return prefix(c);
+    }
+    return {};
+}
+
+fn Op, isize binary(TokenKind t) {
+    switch t {
+    case TokenKind.Or:
+        return Op.KeepTrue, 1;
+    case TokenKind.And:
+        return Op.KeepFalse, 2;
+    case TokenKind.Eq:
+        return Op.Eq, 3;
+    case TokenKind.NotEq:
+        return Op.Ne, 3;
+    case TokenKind.Less:
+        return Op.Lt, 3;
+    case TokenKind.LessEq:
+        return Op.Le, 3;
+    case TokenKind.Greater:
+        return Op.Gt, 3;
+    case TokenKind.GreaterEq:
+        return Op.Ge, 3;
+    case TokenKind.Concat:
+        return Op.Concat, 4;
+    case TokenKind.Plus:
+        return Op.Add, 5;
+    case TokenKind.Minus:
+        return Op.Sub, 5;
+    case TokenKind.Star:
+        return Op.Mul, 6;
+    case TokenKind.Slash:
+        return Op.Div, 6;
+    case TokenKind.Percent:
+        return Op.Mod, 6;
+    case TokenKind.Caret:
+        return Op.Pow, 8;
+    default:
+        return Op.Nil, 0;
+    }
+}
+
+fn Expr expression(*Compiler c, isize min_prec = 1) {
+    Expr left;
+    if (!enter(c))
+        return left;
+    defer c.parser.depth -= 1;
+    TokenKind t = token(c);
+    if t == TokenKind.Minus || t == TokenKind.Not || t == TokenKind.Hash {
+        advance(c);
+        load(c, expression(c, 7));
+        emit(c, if (t == TokenKind.Minus) Op.Neg else if (t == TokenKind.Not) Op.Not else Op.Len);
+    } else {
+        left = atom(c);
+    }
+
+    while healthy(c) {
+        Op op, isize prec = binary(token(c));
+        if (prec < min_prec)
+            break;
+        advance(c);
+        load(c, left);
+        bool lazy = op == Op.KeepTrue || op == Op.KeepFalse;
+        isize jump = if (lazy) emit(c, op) else 0;
+        load(c, expression(c, prec + (op != Op.Pow && op != Op.Concat) as isize));
+        if (lazy)
+            patch(c, jump);
+        else
+            emit(c, op);
+        left = {};
+    }
+    left
+}
+
+fn *T clone_items<T>(*Heap heap, *Vec<T> v) {
+    if (v.empty())
+        return null;
+    *T p = heap_alloc(heap, v.len(), sizeof(T)) as *T;
+    if (p != null)
+        mem_move(p as *u8, v.data() as *u8, v.len() * sizeof(T));
+    p
+}
+
+fn *Proto finish(*Compiler c) {
+    if (!healthy(c))
+        return null;
+    emit(c, Op.Mark);
+    emit(c, Op.Return);
+    *Heap heap = c.parser.lexer.heap;
+    *Proto p = object_alloc(heap, ObjectKind.Proto, sizeof(Proto)) as *Proto;
+    if (p == null)
+        return null;
+    p.code_count = c.code.len();
+    p.constant_count = c.constants.len();
+    p.child_count = c.children.len();
+    p.capture_count = c.captures.len();
+    p.code = clone_items(heap, &c.code);
+    p.constants = clone_items(heap, &c.constants);
+    p.children = clone_items(heap, &c.children);
+    p.captures = clone_items(heap, &c.captures);
+    p.params = c.params;
+    p.slots = c.slots;
+    p.vararg = c.vararg;
+    if (heap.oom) null else p
+}
+
+fn function_body(*Compiler c, bool method) {
+    if (!enter(c))
+        return;
+    defer c.parser.depth -= 1;
+    Compiler child;
+    child.parser = c.parser;
+    child.outer = c;
+    if (method)
+        declare(&child, Str("self"));
+    expect(c, TokenKind.LParen, "expected ( before parameters");
+    if healthy(c) && token(c) != TokenKind.RParen {
+        while true {
+            if take(c, TokenKind.Ellipsis) {
+                child.vararg = true;
+                break;
+            }
+            declare(&child, name(c));
+            if (!healthy(c) || !take(c, TokenKind.Comma))
+                break;
+        }
+    }
+    expect(c, TokenKind.RParen, "expected ) after parameters");
+    child.params = child.locals.len();
+    block(&child);
+    expect(c, TokenKind.End, "expected end after function");
+    *Proto p = finish(&child);
+    if p != null {
+        emit(c, Op.Closure, c.children.len());
+        c.children.push(p);
+    }
+}
+
+fn clear(*Compiler c, isize first) {
+    if (first < c.slots)
+        emit(c, Op.Clear, first, c.slots);
+}
+
+fn scoped_block(*Compiler c) {
+    isize locals = c.locals.len(), first = c.slots;
+    block(c);
+    clear(c, first);
+    c.locals.truncate(locals);
+}
+
+fn loop_end(*Compiler c) {
+    Loop loop = c.loops.pop();
+    for (isize i = loop.breaks; i >= 0;) {
+        isize next = c.code.at(i).a;
+        patch(c, i);
+        i = next;
+    }
+}
+
+fn if_statement(*Compiler c) {
+    Vec<isize> ends;
+    while healthy(c) {
+        load(c, expression(c));
+        expect(c, TokenKind.Then, "expected then");
+        isize other = emit(c, Op.JumpFalse);
+        scoped_block(c);
+        if token(c) == TokenKind.End {
+            patch(c, other);
+            break;
+        }
+        ends.push(emit(c, Op.Jump));
+        patch(c, other);
+        if !take(c, TokenKind.ElseIf) {
+            if (take(c, TokenKind.Else))
+                scoped_block(c);
+            break;
+        }
+    }
+    for (isize i = 0; i < ends.len(); i += 1)
+        patch(c, *ends.at(i));
+    expect(c, TokenKind.End, "expected end after if");
+}
+
+fn while_statement(*Compiler c) {
+    isize start = c.code.len();
+    load(c, expression(c));
+    expect(c, TokenKind.Do, "expected do after while");
+    isize done = emit(c, Op.JumpFalse);
+    isize first = c.slots;
+    c.loops.push({ .first_slot = first, .breaks = -1 });
+    scoped_block(c);
+    emit(c, Op.Jump, start);
+    patch(c, done);
+    loop_end(c);
+    expect(c, TokenKind.End, "expected end after while");
+}
+
+fn repeat_statement(*Compiler c) {
+    isize start = c.code.len(), locals = c.locals.len();
+    isize first = c.slots;
+    c.loops.push({ .first_slot = first, .breaks = -1 });
+    block(c);
+    expect(c, TokenKind.Until, "expected until after repeat");
+    load(c, expression(c));
+    clear(c, first);
+    c.locals.truncate(locals);
+    emit(c, Op.JumpFalse, start);
+    loop_end(c);
+}
+
+fn for_statement(*Compiler c) {
+    Vec<Str> names;
+    names.push(name(c));
+    bool numeric = take(c, TokenKind.Assign);
+    isize hidden = c.slots, locals = c.locals.len();
+    c.slots += 3;
+    if numeric {
+        load(c, expression(c));
+        expect(c, TokenKind.Comma, "expected , after initial value");
+        load(c, expression(c));
+        if (take(c, TokenKind.Comma))
+            load(c, expression(c));
+        else
+            emit(c, Op.Constant, constant(c, number(1.0)));
+        emit(c, Op.ForPrep, hidden);
+    } else {
+        while (healthy(c) && take(c, TokenKind.Comma))
+            names.push(name(c));
+        expect(c, TokenKind.In, "expected in after names");
+        emit(c, Op.Mark);
+        expressions(c);
+        emit(c, Op.Adjust, 3);
+        for (isize i = 3; i > 0; i -= 1)
+            emit(c, Op.NewLocal, hidden + i - 1);
+    }
+    expect(c, TokenKind.Do, "expected do after for");
+    isize start = c.code.len(), first = c.slots, done;
+    for (isize i = 0; i < names.len(); i += 1)
+        declare(c, *names.at(i));
+    if numeric {
+        emit(c, Op.ForTest, hidden, first);
+        done = emit(c, Op.JumpFalse);
+    } else {
+        emit(c, Op.GetLocal, hidden);
+        emit(c, Op.Mark);
+        emit(c, Op.GetLocal, hidden + 1);
+        emit(c, Op.GetLocal, hidden + 2);
+        emit(c, Op.Call, 0, names.len());
+        for (isize i = names.len(); i > 0; i -= 1)
+            emit(c, Op.NewLocal, first + i - 1);
+        emit(c, Op.GetLocal, first);
+        done = emit(c, Op.JumpNil);
+        emit(c, Op.GetLocal, first);
+        emit(c, Op.SetLocal, hidden + 2);
+    }
+    c.loops.push({ .first_slot = first, .breaks = -1 });
+    block(c);
+    clear(c, first);
+    emit(c, Op.Jump, start);
+    patch(c, done);
+    loop_end(c);
+    clear(c, hidden);
+    c.locals.truncate(locals);
+    expect(c, TokenKind.End, "expected end after for");
+}
+
+fn local_statement(*Compiler c) {
+    if take(c, TokenKind.Function) {
+        isize slot = declare(c, name(c));
+        emit(c, Op.Nil);
+        emit(c, Op.NewLocal, slot);
+        function_body(c, false);
+        emit(c, Op.SetLocal, slot);
+        return;
+    }
+
+    Vec<Str> names;
+    names.push(name(c));
+    while (healthy(c) && take(c, TokenKind.Comma))
+        names.push(name(c));
+    emit(c, Op.Mark);
+    if (take(c, TokenKind.Assign))
+        expressions(c);
+    emit(c, Op.Adjust, names.len());
+    isize first = c.slots;
+    for (isize i = 0; i < names.len(); i += 1)
+        declare(c, *names.at(i));
+    for (isize i = names.len(); i > 0; i -= 1)
+        emit(c, Op.NewLocal, first + i - 1);
+}
+
+fn function_statement(*Compiler c) {
+    isize first = c.slots;
+    Expr target = variable(c, name(c));
+    while take(c, TokenKind.Dot) {
+        load(c, target);
+        emit(c, Op.Constant, key_constant(c, name(c)));
+        target = { .kind = ExprKind.Index };
+    }
+    bool method = take(c, TokenKind.Colon);
+    if method {
+        load(c, target);
+        emit(c, Op.Constant, key_constant(c, name(c)));
+        target = { .kind = ExprKind.Index };
+    }
+    target = hold_target(c, target);
+    function_body(c, method);
+    save(c, target);
+    clear(c, first);
+}
+
+fn assignment_or_call(*Compiler c) {
+    Expr x = prefix(c);
+    if x.kind == ExprKind.Call && token(c) != TokenKind.Assign && token(c) != TokenKind.Comma {
+        load(c, x, 0);
+        return;
+    }
+    isize first = c.slots;
+    Vec<Expr> targets;
+    targets.push(hold_target(c, x));
+    while (healthy(c) && take(c, TokenKind.Comma))
+        targets.push(hold_target(c, prefix(c)));
+    expect(c, TokenKind.Assign, "expected assignment or a function call");
+    emit(c, Op.Mark);
+    expressions(c);
+    emit(c, Op.Adjust, targets.len());
+    for (isize i = targets.len(); i > 0; i -= 1)
+        save(c, *targets.at(i - 1));
+    clear(c, first);
+}
+
+fn bool block_end(TokenKind t) return t == TokenKind.Eof || t == TokenKind.End ||
+    t == TokenKind.Else || t == TokenKind.ElseIf || t == TokenKind.Until;
+
+fn block(*Compiler c) {
+    if (!enter(c))
+        return;
+    defer c.parser.depth -= 1;
+    while healthy(c) && !block_end(token(c)) {
+        TokenKind t = token(c);
+        if (t != TokenKind.Name && t != TokenKind.LParen)
+            advance(c);
+        switch t {
+        case TokenKind.If:
+            if_statement(c);
+            break;
+        case TokenKind.While:
+            while_statement(c);
+            break;
+        case TokenKind.Repeat:
+            repeat_statement(c);
+            break;
+        case TokenKind.For:
+            for_statement(c);
+            break;
+        case TokenKind.Do:
+            scoped_block(c);
+            expect(c, TokenKind.End, "expected end after do");
+            break;
+        case TokenKind.Function:
+            function_statement(c);
+            break;
+        case TokenKind.Local:
+            local_statement(c);
+            break;
+        case TokenKind.Return:
+            emit(c, Op.Mark);
+            if (!block_end(token(c)) && token(c) != TokenKind.Semi)
+                expressions(c);
+            emit(c, Op.Return);
+            take(c, TokenKind.Semi);
+            return;
+        case TokenKind.Break:
+            if c.loops.empty() {
+                fail(error(c), c.parser.line, "break outside a loop");
+                return;
+            }
+            *Loop loop = c.loops.at(c.loops.len() - 1);
+            clear(c, loop.first_slot);
+            loop.breaks = emit(c, Op.Jump, loop.breaks);
+            take(c, TokenKind.Semi);
+            return;
+        case TokenKind.Semi:
+            break;
+        case TokenKind.Name, TokenKind.LParen:
+            assignment_or_call(c);
+            break;
+        default:
+            fail(error(c), c.parser.line, "unexpected token in statement");
+            break;
+        }
+    }
+}
+
+pub fn *Proto compile(*Heap h, Str source, *Error err) {
+    Parser p;
+    p.lexer.source = source;
+    p.lexer.heap = h;
+    p.lexer.error = err;
+    p.lexer.line = 1;
+    if (source.at(0) == '#')
+        while (p.lexer.pos < source.n && source.at(p.lexer.pos) != '\n')
+            p.lexer.pos += 1;
+    p.current = lex(&p.lexer);
+    p.ahead = lex(&p.lexer);
+    p.line = 1;
+    Compiler c;
+    c.parser = &p;
+    c.vararg = true;
+    block(&c);
+    expect(&c, TokenKind.Eof, "expected end of chunk");
+    finish(&c)
+}
