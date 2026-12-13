@@ -115,28 +115,36 @@ records one execution per VM.
 | Initial measurement | 37.034 ms | 38.199 ms | +3.15% |
 | Compare call saves with eviction | 38.694 ms | 39.647 ms | +2.46% |
 | Rebuild addresses at less frequent uses | 35.295 ms | 34.577 ms | −2.04% |
+| Reuse stack slots across calls | 35.470 ms | 34.715 ms | −2.13% |
 
 Comparing call saves with eviction removed three stack stores and one
 reload from the common decode block. Rebuilding the destination address
 where needed freed a register for the prototype pointer, removing the
 last stack reload there. The VM still loads the code pointer from the
-prototype. The frame grew from 328 to 344 bytes. Both VMs ran faster in
-the last measurement, so the change in elapsed time cannot be attributed
-entirely to the compiler.
+prototype.
 
-For the last two rows, `perf stat` counted user-mode events over the whole
+Keeping the prototype in a register changed which values needed saving
+across calls. The allocator reserved one 8-byte slot per such value in
+`run`, raising the count from six to eight and the frame from 328 to
+344 bytes. No call needs more than three saves. Reusing slots across
+calls saves 40 bytes before alignment. With 8 bytes of padding the
+frame is now 312 bytes. Only the frame size and stack offsets changed
+in the assembly for `run`. The single timings cannot establish a speed
+change from slot reuse.
+
+For the last three rows, `perf stat` counted user-mode events over the whole
 process, including startup and teardown. The dispatch counters
 (`ls_dispatch.ld_dispatch` and `ls_dispatch.store_dispatch`) include
 ordinary program loads and stores as well as register spills.
 
-| Event | Previous C | Previous rivr | Latest C | Latest rivr |
-| --- | ---: | ---: | ---: | ---: |
-| Cycles | 188,526,329 | 189,646,799 | 185,819,612 | 184,107,300 |
-| Instructions | 740,855,976 | 767,717,160 | 740,855,905 | 756,372,963 |
-| Load dispatches | 194,783,072 | 200,023,898 | 193,126,379 | 192,850,878 |
-| Store dispatches | 112,039,455 | 111,323,581 | 111,081,189 | 109,506,502 |
-| Branches | 145,208,985 | 121,797,850 | 145,208,920 | 121,797,687 |
-| Branch misses | 638,788 | 120,364 | 534,481 | 44,914 |
+| Event | C | rivr (328 B) | C | rivr (344 B) | C | rivr (312 B) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cycles | 188,526,329 | 189,646,799 | 185,819,612 | 184,107,300 | 185,188,951 | 185,002,145 |
+| Instructions | 740,855,976 | 767,717,160 | 740,855,905 | 756,372,963 | 740,855,916 | 756,372,960 |
+| Load dispatches | 194,783,072 | 200,023,898 | 193,126,379 | 192,850,878 | 193,886,431 | 192,445,662 |
+| Store dispatches | 112,039,455 | 111,323,581 | 111,081,189 | 109,506,502 | 111,645,793 | 109,318,057 |
+| Branches | 145,208,985 | 121,797,850 | 145,208,920 | 121,797,687 | 145,208,931 | 121,797,684 |
+| Branch misses | 638,788 | 120,364 | 534,481 | 44,914 | 567,508 | 46,787 |
 
 Earlier untimed instrumentation counted 5,156,013 dispatches, 258,000
 tables and 16,000 resizes in each VM. C completed 668 collections and

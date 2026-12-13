@@ -45,7 +45,9 @@ saving a value around calls with spilling it or evicting other values.
 It can also rebuild an indexed address at less frequent uses to free
 a register for a loop invariant. On x86-64 this keeps MiniLua's prototype
 pointer in a register. `make test-minilua` checks that the common decode
-block has no stack accesses.
+block has no stack accesses. Values saved around separate calls reuse
+stack slots of the same size and alignment. MiniLua's `run` needs only
+three such slots, bringing its x86-64 frame down from 344 to 312 bytes.
 
 ## Targets
 
