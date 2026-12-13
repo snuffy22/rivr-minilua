@@ -40,6 +40,11 @@ pinned C MiniLua, then times both VMs over the same script. The
 [MiniLua example](examples/minilua/README.md) describes the supported
 subset, tests, timing boundaries and runtime differences.
 
+Under register pressure the shared allocator compares the cost of
+saving a value around calls with spilling it or evicting other values.
+On x86-64 this keeps the next program counter, destination index and
+destination address in registers during MiniLua instruction decoding.
+
 ## Targets
 
 15 backend families for 33 targets (default: host target via `rivr --host-target`):

@@ -106,9 +106,35 @@ The port uses rivr's allocator and a smaller set of built-ins. The C runner
 opens its original libraries and uses libc allocation. Live heap sizes
 and collection counts can therefore differ even with identical bytecode.
 
-On a Ryzen 9 7950X virtual CPU pinned to logical CPU 2, one x86-64
-baseline (SSE2) run at `-O2 -ffp-contract=off` took 37.034 ms for GCC
-14.2.0 and 38.199 ms for rivr. Untimed instrumentation counted 5,156,013
-dispatches, 258,000 tables and 16,000 resizes in each VM. C completed
-668 collections and rivr completed 1,002. The timings measure the two
-runtimes together with their generated code.
+On a Ryzen 9 7950X virtual CPU pinned to logical CPU 2, both compilers
+targeted baseline x86-64 (SSE2) at `-O2 -ffp-contract=off`. Each row
+records one execution per VM.
+
+| Register allocator | C (GCC 14.2.0) | rivr | rivr time above C |
+| --- | ---: | ---: | ---: |
+| Previous measurement | 37.034 ms | 38.199 ms | 3.15% |
+| Compare call saves with eviction | 38.694 ms | 39.647 ms | 2.46% |
+
+The new allocator removed three stack stores and one reload from the
+common instruction decode block. A reload of the prototype pointer
+remains. Both times rose between runs, so these measurements alone
+cannot establish a speedup.
+
+For the second row, `perf stat` counted user-mode events over the whole
+process, including startup and teardown. The dispatch counters
+(`ls_dispatch.ld_dispatch` and `ls_dispatch.store_dispatch`) include
+ordinary program loads and stores as well as register spills.
+
+| Event | C | rivr |
+| --- | ---: | ---: |
+| Cycles | 188,526,329 | 189,646,799 |
+| Instructions | 740,855,976 | 767,717,160 |
+| Load dispatches | 194,783,072 | 200,023,898 |
+| Store dispatches | 112,039,455 | 111,323,581 |
+| Branches | 145,208,985 | 121,797,850 |
+| Branch misses | 638,788 | 120,364 |
+
+Earlier untimed instrumentation counted 5,156,013 dispatches, 258,000
+tables and 16,000 resizes in each VM. C completed 668 collections and
+rivr completed 1,002. The timings measure the two runtimes together
+with their generated code.
