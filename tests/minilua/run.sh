@@ -8,6 +8,25 @@ ulimit -d "${RIVR_MEMLIMIT:-2097152}"
 out=${MINILUA_TEST_OUT:-tmp/minilua}
 mkdir -p "$out"
 
+# Identify the x86-64 instruction decode block by its indexed fetch and
+# six-bit opcode mask, independent of block numbers and register choices.
+if [ -n "${MINILUA_COMPILER:-}" ]; then
+    timeout "$limit" "$MINILUA_COMPILER" --target x86-64 -O2 -ffp-contract=off -S \
+        -o "$out/decode" examples/minilua/main.rv > "$out/decode.s"
+    awk '
+        /^run:/ { vm = 1 }
+        vm && (/^\.Lb/ || /^$/) {
+            if (fetch && mask) { found = 1; bad += stack }
+            fetch = mask = stack = 0
+            if (!NF) vm = 0
+        }
+        vm && /ld32u.*<< 2$/ { fetch = 1 }
+        vm && /andi.*, 63$/ { mask = 1 }
+        vm && /rsp/ { stack = 1 }
+        END { exit !found || bad }
+    ' "$out/decode.s" || { echo "Missing or spilled MiniLua decode block" >&2; exit 1; }
+fi
+
 timeout "$limit" "$@" tests/minilua/semantics.lua first second
 printf 'ok\t42\ttrue\n' > "$out/gc.expect"
 timeout "$limit" "$@" tests/minilua/gc.lua first second > "$out/gc.out"

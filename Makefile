@@ -46,7 +46,7 @@ $(MINILUA): $(BUILD)/rivr $(MINILUA_SRC) $(MINILUA_LIB)
 minilua: $(MINILUA)
 
 test-minilua: $(MINILUA)
-	tests/minilua/run.sh $(MINILUA_RUN) $(MINILUA)
+	MINILUA_COMPILER="$(BUILD)/rivr" tests/minilua/run.sh $(MINILUA_RUN) $(MINILUA)
 
 bench-minilua: $(MINILUA)
 ifeq ($(MINILUA_TARGET),)

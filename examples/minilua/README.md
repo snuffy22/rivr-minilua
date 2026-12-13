@@ -110,29 +110,33 @@ On a Ryzen 9 7950X virtual CPU pinned to logical CPU 2, both compilers
 targeted baseline x86-64 (SSE2) at `-O2 -ffp-contract=off`. Each row
 records one execution per VM.
 
-| Register allocator | C (GCC 14.2.0) | rivr | rivr time above C |
+| Register allocator | C (GCC 14.2.0) | rivr | rivr time relative to C |
 | --- | ---: | ---: | ---: |
-| Previous measurement | 37.034 ms | 38.199 ms | 3.15% |
-| Compare call saves with eviction | 38.694 ms | 39.647 ms | 2.46% |
+| Initial measurement | 37.034 ms | 38.199 ms | +3.15% |
+| Compare call saves with eviction | 38.694 ms | 39.647 ms | +2.46% |
+| Rebuild addresses at less frequent uses | 35.295 ms | 34.577 ms | −2.04% |
 
-The new allocator removed three stack stores and one reload from the
-common instruction decode block. A reload of the prototype pointer
-remains. Both times rose between runs, so these measurements alone
-cannot establish a speedup.
+Comparing call saves with eviction removed three stack stores and one
+reload from the common decode block. Rebuilding the destination address
+where needed freed a register for the prototype pointer, removing the
+last stack reload there. The VM still loads the code pointer from the
+prototype. The frame grew from 328 to 344 bytes. Both VMs ran faster in
+the last measurement, so the change in elapsed time cannot be attributed
+entirely to the compiler.
 
-For the second row, `perf stat` counted user-mode events over the whole
+For the last two rows, `perf stat` counted user-mode events over the whole
 process, including startup and teardown. The dispatch counters
 (`ls_dispatch.ld_dispatch` and `ls_dispatch.store_dispatch`) include
 ordinary program loads and stores as well as register spills.
 
-| Event | C | rivr |
-| --- | ---: | ---: |
-| Cycles | 188,526,329 | 189,646,799 |
-| Instructions | 740,855,976 | 767,717,160 |
-| Load dispatches | 194,783,072 | 200,023,898 |
-| Store dispatches | 112,039,455 | 111,323,581 |
-| Branches | 145,208,985 | 121,797,850 |
-| Branch misses | 638,788 | 120,364 |
+| Event | Previous C | Previous rivr | Latest C | Latest rivr |
+| --- | ---: | ---: | ---: | ---: |
+| Cycles | 188,526,329 | 189,646,799 | 185,819,612 | 184,107,300 |
+| Instructions | 740,855,976 | 767,717,160 | 740,855,905 | 756,372,963 |
+| Load dispatches | 194,783,072 | 200,023,898 | 193,126,379 | 192,850,878 |
+| Store dispatches | 112,039,455 | 111,323,581 | 111,081,189 | 109,506,502 |
+| Branches | 145,208,985 | 121,797,850 | 145,208,920 | 121,797,687 |
+| Branch misses | 638,788 | 120,364 | 534,481 | 44,914 |
 
 Earlier untimed instrumentation counted 5,156,013 dispatches, 258,000
 tables and 16,000 resizes in each VM. C completed 668 collections and
