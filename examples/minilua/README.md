@@ -3,10 +3,10 @@
 
 # MiniLua
 
-MiniLua compiles Lua 5.1 source to in-memory stack bytecode and executes it
+MiniLua compiles Lua 5.1 source to 32-bit register bytecode and executes it
 in a standalone native rivr binary. It uses rivr's standard library and
-Linux system calls. The compiler and VM follow the Lua 5.1.5 behavior
-used by LuaJIT's host tool. See the [pinned MiniLua reference](https://github.com/LuaJIT/LuaJIT/blob/b82d612fe6d4d9901e63cb9fb9d7ddd201b03180/src/host/minilua.c)
+Linux system calls. The VM follows the Lua 5.1.5 implementation in LuaJIT's
+host tool for the subset below. See the [pinned MiniLua reference](https://github.com/LuaJIT/LuaJIT/blob/b82d612fe6d4d9901e63cb9fb9d7ddd201b03180/src/host/minilua.c)
 and the [original Lua license](LICENSE-LUA).
 
 ```sh
@@ -19,7 +19,7 @@ make test-minilua MINILUA_TARGET=ppc MINILUA_RUN=qemu-ppc
 
 The script path is in `arg[0]`. Subsequent arguments are strings available
 through both `arg[1]` onward and the chunk's `...`. Use `--` to pass a file
-name that begins with `--time`. The runner exits with status 1 on file,
+name that starts with `--`. The runner exits with status 1 on file,
 syntax or execution errors and 2 on missing command-line arguments. Syntax
 and execution diagnostics include a source line. Scripts run to completion
 or the first error.
@@ -45,12 +45,13 @@ or the first error.
   arguments and returns, and colon definitions and calls. The final call or
   vararg expression in an expression list expands to multiple values unless
   parenthesized. A bare semicolon is accepted as an empty statement.
-- Tables use dynamic hash storage and support positional and keyed
+- Tables use an array for dense positive integer keys and chained hash
+  nodes for other keys. They support positional and keyed
   constructors, indexing, field access and nil deletion. Nil and NaN
   are invalid assignment keys. Table length returns a sequence boundary
   and can differ from other Lua implementations on tables with holes.
-  Iteration order is unspecified. A key supplied to `next` must still be
-  present in the table.
+  Iteration order is unspecified. Traversal with `next` supports deleting
+  the current entry.
 - Globals are `_G`, `_VERSION`, `arg`, `assert`, `error`, `type`,
   `tonumber`, `tostring`, `print`, `next`, `pairs`, `ipairs`, `rawget`,
   `rawset`, `unpack` and `collectgarbage`. `tonumber` accepts its default
@@ -59,17 +60,19 @@ or the first error.
 - The runner accepts source files only. Metatables, weak references,
   finalizers, coroutines, protected calls, function environments, dynamic
   loading, Lua standard-library modules and LuaJIT's `bit` module are
-  outside this subset. Runtime calls use growable VM frames and have no
-  tail-call optimization. Parser nesting is limited to 200 combined
+  outside this subset. Calls share a growable register stack. Tail calls
+  to Lua functions reuse the caller's frame. Functions use at most 249
+  registers and 60 upvalues. Parser nesting is limited to 200 combined
   expression, function and block levels. Allocation failures from the
   rivr library's source strings and growable arrays use its fatal
   out-of-memory path.
 
 The parser records its first error and returns through rivr's normal
 scope cleanup. The VM reports execution errors through the dispatch loop.
-This replaces the reference's nonlocal jumps. The mark-and-sweep collector
-traces the live frames, stack, local slots, varargs and global environment,
-including cycles through tables and closure upvalues.
+This replaces the reference's nonlocal jumps. Captured variables refer to
+open stack slots until the scope closes. The incremental collector uses
+alternating white colors, write barriers and separate string and object
+sweeps. Its work budget and pause follow Lua 5.1's defaults.
 
 ## Checks and benchmark
 
@@ -84,7 +87,28 @@ It checks the result against 2,911,616,000. After call `i` in one round
 the closure has accumulated `2*i*(i+1) + i*bias`. Summing over `i` and
 using the sum 6,000 for the round biases gives the expected checksum.
 
-`--time` reads the monotonic clock immediately before and after VM
-dispatch. It reports elapsed nanoseconds and collections on stderr,
-including allocation and collection during execution. File loading,
-lexing, compilation, VM setup and final teardown are outside the interval.
+`make bench-minilua` downloads the pinned C file into the build tree on
+first use, checks its SHA-256 and builds the timing wrapper with
+`$CC -O2 -ffp-contract=off`. Set `MINILUA_C=/path/to/minilua.c` for an
+offline copy. The rivr build uses the same optimization and contraction
+settings. Set `PIN` to run both on one logical CPU. A cross build with
+`MINILUA_TARGET` runs only the target VM.
+
+Before timing, the host benchmark compares `--dump-bytecode` output for
+every prototype in the workload, including register counts, instructions,
+closure bindings and constants. A difference stops the benchmark. Both
+runners open the main frame and finish a full collection before reading
+`CLOCK_MONOTONIC` immediately around VM dispatch. The interval includes
+calls, allocation, incremental collection and the Lua checksum assertion.
+Loading, compilation, setup, reporting and teardown are outside it.
+
+The port uses rivr's allocator and a smaller set of built-ins. The C runner
+opens its original libraries and uses libc allocation. Live heap sizes
+and collection counts can therefore differ even with identical bytecode.
+
+On a Ryzen 9 7950X virtual CPU pinned to logical CPU 2, one x86-64
+baseline (SSE2) run at `-O2 -ffp-contract=off` took 37.034 ms for GCC
+14.2.0 and 38.199 ms for rivr. Untimed instrumentation counted 5,156,013
+dispatches, 258,000 tables and 16,000 resizes in each VM. C completed
+668 collections and rivr completed 1,002. The timings measure the two
+runtimes together with their generated code.

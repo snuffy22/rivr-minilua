@@ -18,6 +18,12 @@ struct Parser {
 struct Local {
     Str name;
     isize index;
+    bool captured;
+}
+
+struct Capture {
+    isize index;
+    bool local_slot;
 }
 
 struct Loop {
@@ -28,20 +34,23 @@ struct Compiler {
     *Parser parser;
     *Compiler outer;
     Vec<Loop> loops;
-    Vec<Instruction> code;
+    Vec<isize> breaks;
+    Vec<u32> code;
+    Vec<i32> lines;
+    *Table constant_map;
     Vec<Value> constants;
     Vec<*Proto> children;
     Vec<Capture> captures;
     Vec<Local> locals;
-    isize slots, params;
+    isize slots, max_slots, params;
     bool vararg;
 }
 
-enum ExprKind { Ready, Local, Up, Global, Index, Call, Vararg }
+enum ExprKind { Temp, Local, Up, Global, Index, Constant, Call, Vararg, Reloc }
 
 struct Expr {
     ExprKind kind;
-    isize index;
+    isize index, key;
 }
 
 fn *Error error(*Compiler c) return c.parser.lexer.error;
@@ -81,18 +90,46 @@ fn Str name(*Compiler c) {
     n
 }
 
-fn isize emit(*Compiler c, Op op, isize a = 0, isize b = 0) {
+fn reserve(*Compiler c, isize end) {
+    if (end >= 250)
+        syntax(c, "function needs too many registers");
+    c.max_slots = max(c.max_slots, end);
+}
+
+fn isize emit(*Compiler c, Op op, isize a = 0, isize b = 0, isize k = 0) {
     isize pc = c.code.len();
-    c.code.push({ .op = op, .a = a, .b = b, .line = c.parser.line });
+    c.code.push((op as u32) | (a as u32 << 6) | (b as u32 << 23) | (k as u32 << 14));
+    c.lines.push(c.parser.line as i32);
     pc
 }
 
+fn patch_to(*Compiler c, isize pc, isize dest) {
+    isize offset = dest - pc - 1;
+    if (offset < -JUMP_BIAS || offset > JUMP_BIAS)
+        syntax(c, "control structure too long");
+    *c.code.at(pc) = (*c.code.at(pc) & 16383) | ((offset + JUMP_BIAS) as u32 << 14);
+}
+
 fn patch(*Compiler c, isize pc) {
-    c.code.at(pc).a = c.code.len();
+    patch_to(c, pc, c.code.len());
 }
 
 fn isize constant(*Compiler c, Value v) {
+    *Heap h = c.parser.lexer.heap;
+    if (c.constant_map == null)
+        c.constant_map = new_table(h, 0, 0);
+    if h.oom {
+        c.constants.push(nil());
+        return 0;
+    }
+    Value key = if (v.kind == Kind.Nil) object_value(Kind.Table, &c.constant_map.header) else v;
+    Value found = lookup(c.constant_map, key);
+    if (found.kind == Kind.Number)
+        return found.data.num as isize;
     isize i = c.constants.len();
+    if (i > 2 * JUMP_BIAS)
+        syntax(c, "too many constants");
+    store(h, c.constant_map, key, number(i as f64));
     c.constants.push(v);
     i
 }
@@ -104,6 +141,7 @@ fn isize key_constant(*Compiler c, Str key) {
 fn isize declare(*Compiler c, Str n) {
     isize slot = c.slots;
     c.slots += 1;
+    reserve(c, c.slots);
     Local local;
     local.name = n;
     local.index = slot;
@@ -119,12 +157,22 @@ fn Expr resolve(*Compiler c, Str n) {
         Expr outer = resolve(c.outer, n);
         if outer.kind != ExprKind.Global {
             bool local_slot = outer.kind == ExprKind.Local;
+            if local_slot {
+                for (isize j = c.outer.locals.len(); j > 0; j -= 1) {
+                    if c.outer.locals.at(j - 1).index == outer.index {
+                        c.outer.locals.at(j - 1).captured = true;
+                        break;
+                    }
+                }
+            }
             for (isize i = 0; i < c.captures.len(); i += 1) {
                 *Capture up = c.captures.at(i);
                 if (up.index == outer.index && up.local_slot == local_slot)
                     return { .kind = ExprKind.Up, .index = i };
             }
             isize i = c.captures.len();
+            if (i >= 60)
+                syntax(c, "too many upvalues");
             c.captures.push({ .index = outer.index, .local_slot = local_slot });
             return { .kind = ExprKind.Up, .index = i };
         }
@@ -139,60 +187,81 @@ fn Expr variable(*Compiler c, Str n) {
     e
 }
 
-fn load(*Compiler c, Expr x, isize results = 1) {
-    switch x.kind {
-    case ExprKind.Local:
-        emit(c, Op.GetLocal, x.index);
+fn bool multi(Expr e) return e.kind == ExprKind.Call || e.kind == ExprKind.Vararg;
+
+fn results(*Compiler c, Expr e, isize count) {
+    *u32 i = c.code.at(e.index);
+    if (e.kind == ExprKind.Call)
+        *i = (*i & ~(511 as u32 << 14)) | ((count + 1) as u32 << 14);
+    else
+        *i = (*i & 0x7fffff) | ((count + 1) as u32 << 23);
+}
+
+fn load(*Compiler c, Expr e, isize r) {
+    reserve(c, r + 1);
+    switch e.kind {
+    case ExprKind.Temp, ExprKind.Local:
+        if (r != e.index)
+            emit(c, Op.Move, r, e.index);
         break;
-    case ExprKind.Up:
-        emit(c, Op.GetUp, x.index);
+    case ExprKind.Reloc:
+        *c.code.at(e.index) = (*c.code.at(e.index) & ~(255 as u32 << 6)) | (r as u32 << 6);
+        break;
+    case ExprKind.Constant:
+        Value v = *c.constants.at(e.index);
+        if (v.kind == Kind.Nil)
+            emit(c, Op.Nil, r, r);
+        else if (v.kind == Kind.Boolean)
+            emit(c, Op.Bool, r, v.data.boolean as isize);
+        else
+            emit(c, Op.Constant, r, 0, e.index);
         break;
     case ExprKind.Global:
-        emit(c, Op.GetGlobal, x.index);
+        emit(c, Op.GetGlobal, r, 0, e.index);
+        break;
+    case ExprKind.Up:
+        emit(c, Op.GetUp, r, e.index);
         break;
     case ExprKind.Index:
-        emit(c, Op.GetIndex);
-        break;
-    case ExprKind.Call, ExprKind.Vararg:
-        c.code.at(x.index).b = results;
+        emit(c, Op.GetIndex, r, e.index, e.key);
         break;
     default:
+        isize source = arg_a(*c.code.at(e.index));
+        if (source != r)
+            emit(c, Op.Move, r, source);
         break;
     }
 }
 
-fn save(*Compiler c, Expr x) {
-    switch x.kind {
-    case ExprKind.Local:
-        emit(c, Op.SetLocal, x.index);
-        break;
-    case ExprKind.Up:
-        emit(c, Op.SetUp, x.index);
-        break;
-    case ExprKind.Global:
-        emit(c, Op.SetGlobal, x.index);
-        break;
-    case ExprKind.Index:
-        emit(c, Op.GetLocal, x.index);
-        emit(c, Op.GetLocal, x.index + 1);
-        emit(c, Op.SetIndex, 1);
-        break;
-    default:
-        syntax(c, "expected assignment target");
-        break;
-    }
+fn isize operand(*Compiler c, Expr e, isize r, bool allow_constant = true) {
+    if (e.kind == ExprKind.Local)
+        return e.index;
+    if (allow_constant && e.kind == ExprKind.Constant && e.index < RK)
+        return RK + e.index;
+    load(c, e, r);
+    r
 }
 
-fn Expr hold_target(*Compiler c, Expr x) {
-    if x.kind == ExprKind.Index {
-        x.index = c.slots;
-        c.slots += 2;
-        emit(c, Op.NewLocal, x.index + 1);
-        emit(c, Op.NewLocal, x.index);
-    } else if x.kind != ExprKind.Local && x.kind != ExprKind.Up && x.kind != ExprKind.Global {
-        syntax(c, "expected assignment target");
+fn isize key_op(*Compiler c, Str name, isize r) {
+    Expr e = { .kind = ExprKind.Constant, .index = key_constant(c, name) };
+    operand(c, e, r)
+}
+
+fn save(*Compiler c, Expr target, Expr e, isize r) {
+    if target.kind == ExprKind.Local {
+        load(c, e, target.index);
+    } else if target.kind == ExprKind.Index {
+        isize value = operand(c, e, r);
+        emit(c, Op.SetIndex, target.index, target.key, value);
+    } else {
+        isize value = operand(c, e, r, false);
+        if (target.kind == ExprKind.Up)
+            emit(c, Op.SetUp, value, target.index);
+        else if (target.kind == ExprKind.Global)
+            emit(c, Op.SetGlobal, value, 0, target.index);
+        else
+            syntax(c, "expected assignment target");
     }
-    x
 }
 
 fn bool enter(*Compiler c) {
@@ -204,100 +273,162 @@ fn bool enter(*Compiler c) {
     true
 }
 
-fn expressions(*Compiler c, isize last_results = -1) {
-    Expr e = expression(c);
-    while healthy(c) && take(c, TokenKind.Comma) {
-        load(c, e);
-        e = expression(c);
-    }
-    load(c, e, last_results);
+// Fixed lists pad with nil. Open lists pass the last call's top to their consumer.
+fn isize expressions(*Compiler c, isize base, isize wanted = -1, bool returning = false) {
+    Expr e = expression(c, base);
+    finish_list(c, e, base, wanted, returning)
 }
 
-fn table(*Compiler c) {
-    emit(c, Op.Table);
-    isize index = 1;
+fn isize finish_list(*Compiler c, Expr e, isize base, isize wanted, bool returning) {
+    isize n = 0;
+    while healthy(c) && take(c, TokenKind.Comma) {
+        load(c, e, base + n);
+        n += 1;
+        e = expression(c, base + n);
+    }
+    if multi(e) {
+        if (returning && n == 0 && e.kind == ExprKind.Call)
+            *c.code.at(e.index) = (*c.code.at(e.index) & ~63 as u32) | (Op.TailCall as u32);
+        results(c, e, if (wanted < 0) -1 else max(0, wanted - n));
+        reserve(c, base + max(n + 1, wanted));
+        return wanted;
+    }
+    load(c, e, base + n);
+    n += 1;
+    if wanted > n {
+        reserve(c, base + wanted);
+        emit(c, Op.Nil, base + n, base + wanted - 1);
+    }
+    n
+}
+
+fn isize size_hint(isize n) {
+    isize exponent = 0;
+    while n >= 16 {
+        n = (n + 1) >> 1;
+        exponent += 1;
+    }
+    n + (exponent << 3)
+}
+
+fn set_list(*Compiler c, isize r, isize total, isize count) {
+    isize batch = (total - 1) / LIST_BATCH + 1;
+    if batch > 511 {
+        emit(c, Op.SetList, r, count);
+        c.code.push(batch as u32);
+        c.lines.push(c.parser.line as i32);
+    } else {
+        emit(c, Op.SetList, r, count, batch);
+    }
+}
+
+fn table(*Compiler c, isize r) {
+    isize pc = emit(c, Op.Table, r);
+    reserve(c, r + 1);
+    isize array = 0, hash = 0, pending = 0;
     while healthy(c) && token(c) != TokenKind.RBrace {
-        if take(c, TokenKind.LBracket) {
-            emit(c, Op.Dup);
-            load(c, expression(c));
-            expect(c, TokenKind.RBracket, "expected ]");
+        isize next = r + 1 + pending;
+        if token(c) == TokenKind.LBracket || (token(c) == TokenKind.Name &&
+                c.parser.ahead.kind == TokenKind.Assign) {
+            isize key;
+            if take(c, TokenKind.LBracket) {
+                key = operand(c, expression(c, next), next);
+                expect(c, TokenKind.RBracket, "expected ]");
+            } else {
+                key = key_op(c, name(c), next);
+            }
             expect(c, TokenKind.Assign, "expected =");
-            load(c, expression(c));
-            emit(c, Op.SetIndex);
-        } else if token(c) == TokenKind.Name && c.parser.ahead.kind == TokenKind.Assign {
-            emit(c, Op.Dup);
-            emit(c, Op.Constant, key_constant(c, name(c)));
-            advance(c);
-            load(c, expression(c));
-            emit(c, Op.SetIndex);
+            next += (key == next) as isize;
+            isize value = operand(c, expression(c, next), next);
+            emit(c, Op.SetIndex, r, key, value);
+            hash += 1;
         } else {
-            emit(c, Op.Mark);
-            Expr e = expression(c);
+            Expr e = expression(c, next);
             bool last = token(c) == TokenKind.RBrace || ((token(c) == TokenKind.Comma ||
                 token(c) == TokenKind.Semi) && c.parser.ahead.kind == TokenKind.RBrace);
-            load(c, e, if (last) -1 else 1);
-            emit(c, Op.SetList, index);
-            index += 1;
+            if last && multi(e) {
+                results(c, e, -1);
+                set_list(c, r, array + 1, 0);
+                pending = 0;
+            } else {
+                load(c, e, next);
+                pending += 1;
+                array += 1;
+                if pending == LIST_BATCH {
+                    set_list(c, r, array, pending);
+                    pending = 0;
+                }
+            }
         }
         if (!take(c, TokenKind.Comma) && !take(c, TokenKind.Semi))
             break;
     }
     expect(c, TokenKind.RBrace, "expected }");
+    if (pending > 0)
+        set_list(c, r, array, pending);
+    *c.code.at(pc) |= (size_hint(array) as u32 << 23) | (size_hint(hash) as u32 << 14);
 }
 
 fn bool call_start(TokenKind t) return t == TokenKind.LParen || t == TokenKind.LBrace ||
     t == TokenKind.Text;
 
-fn arguments(*Compiler c) {
+fn Expr arguments(*Compiler c, isize r, bool method) {
+    isize base = r + 1 + method as isize, n = 0;
+    reserve(c, base);
     if (token(c) == TokenKind.LParen && c.parser.line != c.parser.current.line)
         syntax(c, "ambiguous call across a newline");
     if take(c, TokenKind.LParen) {
         if !take(c, TokenKind.RParen) {
-            expressions(c);
+            n = expressions(c, base);
             expect(c, TokenKind.RParen, "expected )");
         }
     } else if take(c, TokenKind.LBrace) {
-        table(c);
+        table(c, base);
+        n = 1;
     } else if token(c) == TokenKind.Text {
-        emit(c, Op.Constant, constant(c, c.parser.current.value));
-        advance(c);
+        load(c, atom(c, base), base);
+        n = 1;
     } else {
         syntax(c, "expected call arguments");
     }
+    isize args = if (n < 0) 0 else base - r + n;
+    { .kind = ExprKind.Call, .index = emit(c, Op.Call, r, args, 2) }
 }
 
-fn Expr prefix(*Compiler c) {
+fn Expr field(*Compiler c, Expr e, isize r) {
+    isize t = operand(c, e, r, false);
+    isize key = key_op(c, name(c), r + (t == r) as isize);
+    { .kind = ExprKind.Index, .index = t, .key = key }
+}
+
+fn Expr prefix(*Compiler c, isize r) {
     Expr e;
     if token(c) == TokenKind.Name {
         e = variable(c, name(c));
     } else if take(c, TokenKind.LParen) {
-        load(c, expression(c));
+        load(c, expression(c, r), r);
+        e.index = r;
         expect(c, TokenKind.RParen, "expected )");
     } else {
         syntax(c, "expected expression");
         return e;
     }
-
     while healthy(c) {
         if take(c, TokenKind.Dot) {
-            load(c, e);
-            emit(c, Op.Constant, key_constant(c, name(c)));
-            e = { .kind = ExprKind.Index };
+            e = field(c, e, r);
         } else if take(c, TokenKind.LBracket) {
-            load(c, e);
-            load(c, expression(c));
+            isize t = operand(c, e, r, false);
+            isize next = r + (t == r) as isize;
+            isize key = operand(c, expression(c, next), next);
             expect(c, TokenKind.RBracket, "expected ]");
-            e = { .kind = ExprKind.Index };
+            e = { .kind = ExprKind.Index, .index = t, .key = key };
         } else if take(c, TokenKind.Colon) {
-            load(c, e);
-            emit(c, Op.Method, key_constant(c, name(c)));
-            arguments(c);
-            e = { .kind = ExprKind.Call, .index = emit(c, Op.Call, 0, 1) };
+            Expr f = field(c, e, r);
+            emit(c, Op.Method, r, f.index, f.key);
+            e = arguments(c, r, true);
         } else if call_start(token(c)) {
-            load(c, e);
-            emit(c, Op.Mark);
-            arguments(c);
-            e = { .kind = ExprKind.Call, .index = emit(c, Op.Call, 0, 1) };
+            load(c, e, r);
+            e = arguments(c, r, false);
         } else {
             break;
         }
@@ -305,58 +436,55 @@ fn Expr prefix(*Compiler c) {
     e
 }
 
-fn Expr atom(*Compiler c) {
+fn Expr atom(*Compiler c, isize r) {
     Token t = c.parser.current;
     switch t.kind {
-    case TokenKind.Number, TokenKind.Text:
+    case TokenKind.Number, TokenKind.Text, TokenKind.Nil, TokenKind.True, TokenKind.False:
         advance(c);
-        emit(c, Op.Constant, constant(c, t.value));
-        break;
-    case TokenKind.Nil:
-        advance(c);
-        emit(c, Op.Nil);
-        break;
-    case TokenKind.True, TokenKind.False:
-        advance(c);
-        emit(c, Op.Constant, constant(c, boolean(t.kind == TokenKind.True)));
-        break;
+        Value v = t.value;
+        if (t.kind == TokenKind.Nil)
+            v = nil();
+        if (t.kind == TokenKind.True || t.kind == TokenKind.False)
+            v = boolean(t.kind == TokenKind.True);
+        return { .kind = ExprKind.Constant, .index = constant(c, v) };
     case TokenKind.Function:
         advance(c);
-        function_body(c, false);
+        function_body(c, false, r);
         break;
     case TokenKind.LBrace:
         advance(c);
-        table(c);
+        table(c, r);
         break;
     case TokenKind.Ellipsis:
         advance(c);
         if (!c.vararg)
             syntax(c, "cannot use ... in a non-vararg function");
-        return { .kind = ExprKind.Vararg, .index = emit(c, Op.Vararg, 0, 1) };
+        reserve(c, r + 1);
+        return { .kind = ExprKind.Vararg, .index = emit(c, Op.Vararg, r, 2) };
     default:
-        return prefix(c);
+        return prefix(c, r);
     }
-    return {};
+    { .index = r }
 }
 
 fn Op, isize binary(TokenKind t) {
     switch t {
     case TokenKind.Or:
-        return Op.KeepTrue, 1;
+        return Op.TestSet, 1;
     case TokenKind.And:
-        return Op.KeepFalse, 2;
+        return Op.TestSet, 2;
     case TokenKind.Eq:
         return Op.Eq, 3;
     case TokenKind.NotEq:
-        return Op.Ne, 3;
+        return Op.Eq, 3;
     case TokenKind.Less:
         return Op.Lt, 3;
     case TokenKind.LessEq:
         return Op.Le, 3;
     case TokenKind.Greater:
-        return Op.Gt, 3;
+        return Op.Lt, 3;
     case TokenKind.GreaterEq:
-        return Op.Ge, 3;
+        return Op.Le, 3;
     case TokenKind.Concat:
         return Op.Concat, 4;
     case TokenKind.Plus:
@@ -376,7 +504,7 @@ fn Op, isize binary(TokenKind t) {
     }
 }
 
-fn Expr expression(*Compiler c, isize min_prec = 1) {
+fn Expr expression(*Compiler c, isize r, isize min_prec = 1) {
     Expr left;
     if (!enter(c))
         return left;
@@ -384,26 +512,50 @@ fn Expr expression(*Compiler c, isize min_prec = 1) {
     TokenKind t = token(c);
     if t == TokenKind.Minus || t == TokenKind.Not || t == TokenKind.Hash {
         advance(c);
-        load(c, expression(c, 7));
-        emit(c, if (t == TokenKind.Minus) Op.Neg else if (t == TokenKind.Not) Op.Not else Op.Len);
+        isize source = operand(c, expression(c, r, 7), r, false);
+        Op op = if (t == TokenKind.Minus) Op.Neg else if (t == TokenKind.Not) Op.Not else Op.Len;
+        left = { .kind = ExprKind.Reloc, .index = emit(c, op, r, source) };
     } else {
-        left = atom(c);
+        left = atom(c, r);
     }
-
     while healthy(c) {
-        Op op, isize prec = binary(token(c));
+        t = token(c);
+        Op op, isize prec = binary(t);
         if (prec < min_prec)
             break;
         advance(c);
-        load(c, left);
-        bool lazy = op == Op.KeepTrue || op == Op.KeepFalse;
-        isize jump = if (lazy) emit(c, op) else 0;
-        load(c, expression(c, prec + (op != Op.Pow && op != Op.Concat) as isize));
-        if (lazy)
+        if op == Op.TestSet {
+            isize source = operand(c, left, r, false);
+            emit(c, Op.TestSet, r, source, (t == TokenKind.Or) as isize);
+            isize jump = emit(c, Op.Jump);
+            load(c, expression(c, r, prec + 1), r);
             patch(c, jump);
-        else
-            emit(c, op);
-        left = {};
+            left = { .index = r };
+        } else if op == Op.Concat {
+            load(c, left, r);
+            load(c, expression(c, r + 1, prec), r + 1);
+            left = { .kind = ExprKind.Reloc, .index = emit(c, op, r, r, r + 1) };
+        } else {
+            isize lhs = operand(c, left, r);
+            isize next = r + (lhs == r) as isize;
+            Expr right = expression(c, next, prec + (op != Op.Pow) as isize);
+            isize rhs = operand(c, right, next);
+            if prec == 3 {
+                if t == TokenKind.Greater || t == TokenKind.GreaterEq {
+                    isize tmp = lhs;
+                    lhs = rhs;
+                    rhs = tmp;
+                }
+                emit(c, op, (t != TokenKind.NotEq) as isize, lhs, rhs);
+                emit(c, Op.Jump, 0, 0, JUMP_BIAS + 1);
+                emit(c, Op.Bool, r, 0, 1);
+                emit(c, Op.Bool, r, 1);
+                reserve(c, r + 1);
+                left = { .index = r };
+            } else {
+                left = { .kind = ExprKind.Reloc, .index = emit(c, op, r, lhs, rhs) };
+            }
+        }
     }
     left
 }
@@ -420,8 +572,7 @@ fn *T clone_items<T>(*Heap heap, *Vec<T> v) {
 fn *Proto finish(*Compiler c) {
     if (!healthy(c))
         return null;
-    emit(c, Op.Mark);
-    emit(c, Op.Return);
+    emit(c, Op.Return, 0, 1);
     *Heap heap = c.parser.lexer.heap;
     *Proto p = object_alloc(heap, ObjectKind.Proto, sizeof(Proto)) as *Proto;
     if (p == null)
@@ -433,14 +584,14 @@ fn *Proto finish(*Compiler c) {
     p.code = clone_items(heap, &c.code);
     p.constants = clone_items(heap, &c.constants);
     p.children = clone_items(heap, &c.children);
-    p.captures = clone_items(heap, &c.captures);
+    p.lines = clone_items(heap, &c.lines);
     p.params = c.params;
-    p.slots = c.slots;
+    p.slots = max(2, c.max_slots);
     p.vararg = c.vararg;
     if (heap.oom) null else p
 }
 
-fn function_body(*Compiler c, bool method) {
+fn function_body(*Compiler c, bool method, isize r) {
     if (!enter(c))
         return;
     defer c.parser.depth -= 1;
@@ -467,38 +618,55 @@ fn function_body(*Compiler c, bool method) {
     expect(c, TokenKind.End, "expected end after function");
     *Proto p = finish(&child);
     if p != null {
-        emit(c, Op.Closure, c.children.len());
+        reserve(c, r + 1);
+        if (c.children.len() > 2 * JUMP_BIAS)
+            syntax(c, "too many nested functions");
+        emit(c, Op.Closure, r, 0, c.children.len());
+        for (isize i = 0; i < child.captures.len(); i += 1) {
+            Capture cap = *child.captures.at(i);
+            emit(c, if (cap.local_slot) Op.Move else Op.GetUp, 0, cap.index);
+        }
         c.children.push(p);
     }
 }
 
-fn clear(*Compiler c, isize first) {
-    if (first < c.slots)
-        emit(c, Op.Clear, first, c.slots);
+fn close_scope(*Compiler c, isize first) {
+    for (isize i = c.locals.len(); i > 0; i -= 1) {
+        *Local local = c.locals.at(i - 1);
+        if (local.index < first)
+            break;
+        if local.captured {
+            emit(c, Op.Close, first);
+            break;
+        }
+    }
 }
 
 fn scoped_block(*Compiler c) {
     isize locals = c.locals.len(), first = c.slots;
     block(c);
-    clear(c, first);
+    close_scope(c, first);
     c.locals.truncate(locals);
+    c.slots = first;
 }
 
 fn loop_end(*Compiler c) {
     Loop loop = c.loops.pop();
-    for (isize i = loop.breaks; i >= 0;) {
-        isize next = c.code.at(i).a;
-        patch(c, i);
-        i = next;
-    }
+    while (c.breaks.len() > loop.breaks)
+        patch(c, c.breaks.pop());
+}
+
+fn isize condition(*Compiler c) {
+    isize r = operand(c, expression(c, c.slots), c.slots, false);
+    emit(c, Op.Test, r);
+    emit(c, Op.Jump)
 }
 
 fn if_statement(*Compiler c) {
     Vec<isize> ends;
     while healthy(c) {
-        load(c, expression(c));
+        isize other = condition(c);
         expect(c, TokenKind.Then, "expected then");
-        isize other = emit(c, Op.JumpFalse);
         scoped_block(c);
         if token(c) == TokenKind.End {
             patch(c, other);
@@ -519,28 +687,28 @@ fn if_statement(*Compiler c) {
 
 fn while_statement(*Compiler c) {
     isize start = c.code.len();
-    load(c, expression(c));
+    isize done = condition(c);
     expect(c, TokenKind.Do, "expected do after while");
-    isize done = emit(c, Op.JumpFalse);
     isize first = c.slots;
-    c.loops.push({ .first_slot = first, .breaks = -1 });
+    c.loops.push({ .first_slot = first, .breaks = c.breaks.len() });
     scoped_block(c);
-    emit(c, Op.Jump, start);
+    patch_to(c, emit(c, Op.Jump), start);
     patch(c, done);
     loop_end(c);
     expect(c, TokenKind.End, "expected end after while");
 }
 
 fn repeat_statement(*Compiler c) {
-    isize start = c.code.len(), locals = c.locals.len();
-    isize first = c.slots;
-    c.loops.push({ .first_slot = first, .breaks = -1 });
+    isize start = c.code.len(), locals = c.locals.len(), first = c.slots;
+    c.loops.push({ .first_slot = first, .breaks = c.breaks.len() });
     block(c);
     expect(c, TokenKind.Until, "expected until after repeat");
-    load(c, expression(c));
-    clear(c, first);
+    isize r = operand(c, expression(c, c.slots), c.slots, false);
+    close_scope(c, first);
+    emit(c, Op.Test, r);
+    patch_to(c, emit(c, Op.Jump), start);
     c.locals.truncate(locals);
-    emit(c, Op.JumpFalse, start);
+    c.slots = first;
     loop_end(c);
 }
 
@@ -548,54 +716,37 @@ fn for_statement(*Compiler c) {
     Vec<Str> names;
     names.push(name(c));
     bool numeric = take(c, TokenKind.Assign);
-    isize hidden = c.slots, locals = c.locals.len();
-    c.slots += 3;
+    isize base = c.slots, locals = c.locals.len();
     if numeric {
-        load(c, expression(c));
+        load(c, expression(c, base), base);
         expect(c, TokenKind.Comma, "expected , after initial value");
-        load(c, expression(c));
+        load(c, expression(c, base + 1), base + 1);
         if (take(c, TokenKind.Comma))
-            load(c, expression(c));
+            load(c, expression(c, base + 2), base + 2);
         else
-            emit(c, Op.Constant, constant(c, number(1.0)));
-        emit(c, Op.ForPrep, hidden);
+            emit(c, Op.Constant, base + 2, 0, constant(c, number(1.0)));
     } else {
         while (healthy(c) && take(c, TokenKind.Comma))
             names.push(name(c));
         expect(c, TokenKind.In, "expected in after names");
-        emit(c, Op.Mark);
-        expressions(c);
-        emit(c, Op.Adjust, 3);
-        for (isize i = 3; i > 0; i -= 1)
-            emit(c, Op.NewLocal, hidden + i - 1);
+        expressions(c, base, 3);
+        reserve(c, base + 6);
     }
     expect(c, TokenKind.Do, "expected do after for");
-    isize start = c.code.len(), first = c.slots, done;
+    isize prep = if (numeric) emit(c, Op.ForPrep, base) else emit(c, Op.Jump);
+    c.slots += 3;
     for (isize i = 0; i < names.len(); i += 1)
         declare(c, *names.at(i));
-    if numeric {
-        emit(c, Op.ForTest, hidden, first);
-        done = emit(c, Op.JumpFalse);
-    } else {
-        emit(c, Op.GetLocal, hidden);
-        emit(c, Op.Mark);
-        emit(c, Op.GetLocal, hidden + 1);
-        emit(c, Op.GetLocal, hidden + 2);
-        emit(c, Op.Call, 0, names.len());
-        for (isize i = names.len(); i > 0; i -= 1)
-            emit(c, Op.NewLocal, first + i - 1);
-        emit(c, Op.GetLocal, first);
-        done = emit(c, Op.JumpNil);
-        emit(c, Op.GetLocal, first);
-        emit(c, Op.SetLocal, hidden + 2);
-    }
-    c.loops.push({ .first_slot = first, .breaks = -1 });
+    c.loops.push({ .first_slot = base + 3, .breaks = c.breaks.len() });
     block(c);
-    clear(c, first);
-    emit(c, Op.Jump, start);
-    patch(c, done);
+    close_scope(c, base + 3);
+    patch(c, prep);
+    if (!numeric)
+        emit(c, Op.TForLoop, base, 0, names.len());
+    isize back = if (numeric) emit(c, Op.ForLoop, base) else emit(c, Op.Jump);
+    patch_to(c, back, prep + 1);
     loop_end(c);
-    clear(c, hidden);
+    c.slots = base;
     c.locals.truncate(locals);
     expect(c, TokenKind.End, "expected end after for");
 }
@@ -603,66 +754,88 @@ fn for_statement(*Compiler c) {
 fn local_statement(*Compiler c) {
     if take(c, TokenKind.Function) {
         isize slot = declare(c, name(c));
-        emit(c, Op.Nil);
-        emit(c, Op.NewLocal, slot);
-        function_body(c, false);
-        emit(c, Op.SetLocal, slot);
+        function_body(c, false, slot);
         return;
     }
-
     Vec<Str> names;
     names.push(name(c));
     while (healthy(c) && take(c, TokenKind.Comma))
         names.push(name(c));
-    emit(c, Op.Mark);
     if (take(c, TokenKind.Assign))
-        expressions(c);
-    emit(c, Op.Adjust, names.len());
-    isize first = c.slots;
+        expressions(c, c.slots, names.len());
+    else
+        emit(c, Op.Nil, c.slots, c.slots + names.len() - 1);
     for (isize i = 0; i < names.len(); i += 1)
         declare(c, *names.at(i));
-    for (isize i = names.len(); i > 0; i -= 1)
-        emit(c, Op.NewLocal, first + i - 1);
+}
+
+fn isize after_target(Expr e, isize r) {
+    if e.kind == ExprKind.Index {
+        r = max(r, e.index + 1);
+        if (e.key < RK)
+            r = max(r, e.key + 1);
+    }
+    r
 }
 
 fn function_statement(*Compiler c) {
-    isize first = c.slots;
     Expr target = variable(c, name(c));
-    while take(c, TokenKind.Dot) {
-        load(c, target);
-        emit(c, Op.Constant, key_constant(c, name(c)));
-        target = { .kind = ExprKind.Index };
-    }
+    while (take(c, TokenKind.Dot))
+        target = field(c, target, c.slots);
     bool method = take(c, TokenKind.Colon);
-    if method {
-        load(c, target);
-        emit(c, Op.Constant, key_constant(c, name(c)));
-        target = { .kind = ExprKind.Index };
-    }
-    target = hold_target(c, target);
-    function_body(c, method);
-    save(c, target);
-    clear(c, first);
+    if (method)
+        target = field(c, target, c.slots);
+    isize r = after_target(target, c.slots);
+    function_body(c, method, r);
+    save(c, target, { .index = r }, r);
 }
 
 fn assignment_or_call(*Compiler c) {
-    Expr x = prefix(c);
+    isize r = c.slots;
+    Expr x = prefix(c, r);
     if x.kind == ExprKind.Call && token(c) != TokenKind.Assign && token(c) != TokenKind.Comma {
-        load(c, x, 0);
+        results(c, x, 0);
         return;
     }
-    isize first = c.slots;
     Vec<Expr> targets;
-    targets.push(hold_target(c, x));
-    while (healthy(c) && take(c, TokenKind.Comma))
-        targets.push(hold_target(c, prefix(c)));
-    expect(c, TokenKind.Assign, "expected assignment or a function call");
-    emit(c, Op.Mark);
-    expressions(c);
-    emit(c, Op.Adjust, targets.len());
+    while healthy(c) {
+        if x.kind == ExprKind.Local {
+            // Earlier indexed targets need the old register across later assignments.
+            bool copy = false;
+            for (isize i = 0; i < targets.len(); i += 1) {
+                *Expr prior = targets.at(i);
+                if prior.kind == ExprKind.Index {
+                    if prior.index == x.index {
+                        prior.index = r;
+                        copy = true;
+                    }
+                    if prior.key == x.index {
+                        prior.key = r;
+                        copy = true;
+                    }
+                }
+            }
+            if copy {
+                load(c, x, r);
+                r += 1;
+            }
+        }
+        targets.push(x);
+        r = after_target(x, r);
+        if (!take(c, TokenKind.Comma))
+            break;
+        x = prefix(c, r);
+    }
+    if (!expect(c, TokenKind.Assign, "expected assignment or a function call"))
+        return;
+    Expr first = expression(c, r);
+    if targets.len() == 1 && token(c) != TokenKind.Comma {
+        save(c, x, first, r);
+        return;
+    }
+    finish_list(c, first, r, targets.len(), false);
     for (isize i = targets.len(); i > 0; i -= 1)
-        save(c, *targets.at(i - 1));
-    clear(c, first);
+        save(c, *targets.at(i - 1), { .index = r + i - 1 }, r + i - 1);
 }
 
 fn bool block_end(TokenKind t) return t == TokenKind.Eof || t == TokenKind.End ||
@@ -700,10 +873,10 @@ fn block(*Compiler c) {
             local_statement(c);
             break;
         case TokenKind.Return:
-            emit(c, Op.Mark);
+            isize n = 0;
             if (!block_end(token(c)) && token(c) != TokenKind.Semi)
-                expressions(c);
-            emit(c, Op.Return);
+                n = expressions(c, c.slots, -1, true);
+            emit(c, Op.Return, c.slots, n + 1);
             take(c, TokenKind.Semi);
             return;
         case TokenKind.Break:
@@ -712,8 +885,8 @@ fn block(*Compiler c) {
                 return;
             }
             *Loop loop = c.loops.at(c.loops.len() - 1);
-            clear(c, loop.first_slot);
-            loop.breaks = emit(c, Op.Jump, loop.breaks);
+            close_scope(c, loop.first_slot);
+            c.breaks.push(emit(c, Op.Jump));
             take(c, TokenKind.Semi);
             return;
         case TokenKind.Semi:

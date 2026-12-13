@@ -6,32 +6,42 @@ import std.string;
 import std.sys;
 import math;
 
-pub enum Kind { Nil, Boolean, Number, Text, Table, Closure, Native }
-pub enum ObjectKind { Text, Table, Cell, Closure, Proto }
+pub enum Kind { Nil, Boolean, Number, Text, Table, Closure, Native, Dead }
+pub enum ObjectKind { Text, Table, Cell, Closure, Native, Proto }
 pub enum Native { Assert, Error, Type, ToNumber, ToString, Print, Next, Pairs, IPairs, INext,
         RawGet, RawSet, Unpack, Collect }
 
+// Lua 5.1 instruction layout (lopcodes.h), including the register/constant bit.
 pub enum Op {
-    Constant, Nil, GetLocal, NewLocal, SetLocal, Clear, GetUp, SetUp,
-    GetGlobal, SetGlobal, Table, GetIndex, SetIndex, SetList, Closure,
-    Dup, Pop, Mark, Adjust, Method, Call, Vararg, Return,
-    Jump, JumpFalse, KeepFalse, KeepTrue, JumpNil,
-    ForPrep, ForTest,
-    Not, Neg, Len, Add, Sub, Mul, Div, Mod, Pow, Concat, Eq, Ne, Lt, Le, Gt, Ge,
+    Move, Constant, Bool, Nil, GetUp, GetGlobal, GetIndex, SetGlobal, SetUp, SetIndex,
+    Table, Method, Add, Sub, Mul, Div, Mod, Pow, Neg, Not, Len, Concat, Jump, Eq, Lt, Le,
+    Test, TestSet, Call, TailCall, Return, ForLoop, ForPrep, TForLoop, SetList, Close,
+    Closure, Vararg
 }
+
+pub const isize RK = 256;
+pub const isize JUMP_BIAS = 131071;
+pub const isize LIST_BATCH = 50;
+
+pub fn isize arg_a(u32 i) return ((i >> 6) & 255) as isize;
+pub fn isize arg_b(u32 i) return (i >> 23) as isize;
+pub fn isize arg_c(u32 i) return ((i >> 14) & 511) as isize;
+pub fn isize arg_bx(u32 i) return (i >> 14) as isize;
+pub fn Op opcode(u32 i) return (i & 63) as Op;
+
+pub enum Color { White, Other, Gray, Black }
+pub enum Phase { Pause, Mark, Strings, Sweep }
 
 pub struct Object {
     *Object next, gray;
-    isize bytes;
     ObjectKind kind;
-    bool marked;
+    Color color;
 }
 
 pub union Payload {
     bool boolean;
     f64 num;
     *Object obj;
-    Native native;
 }
 
 pub struct Value {
@@ -45,43 +55,32 @@ pub struct Text {
     u32 hash;
 }
 
-pub struct Entry {
-    Value key, value;
-    u32 hash;
+pub struct Node {
+    Value value, key;
+    *Node next;
 }
 
 pub struct Table {
     Object header;
-    *Entry entries;
-    isize cap, used, live;
+    *Value array;
+    *Node nodes;
+    isize size, capacity, last_free;
 }
 
 pub struct Cell {
     Object header;
+    *Cell next;
+    isize slot;
     Value value;
-}
-
-pub struct Slot {
-    Value value;
-    *Cell cell;
-}
-
-pub struct Instruction {
-    Op op;
-    isize a, b, line;
-}
-
-pub struct Capture {
-    isize index;
-    bool local_slot;
+    *Value ref;
 }
 
 pub struct Proto {
     Object header;
-    *Instruction code;
+    *u32 code;
+    *i32 lines;
     *Value constants;
     **Proto children;
-    *Capture captures;
     isize code_count, constant_count, child_count, capture_count, params, slots;
     bool vararg;
 }
@@ -90,11 +89,22 @@ pub struct Closure {
     Object header;
     *Proto proto;
     **Cell cells;
+    isize count;
+}
+
+pub struct NativeClosure {
+    Object header;
+    Native id;
+    Value upvalue;
 }
 
 pub struct Heap {
-    *Object objects, gray;
-    isize bytes, threshold, collections;
+    *Object objects, gray, again;
+    **Object strings, cursor;
+    isize buckets, interned, bucket;
+    isize bytes, threshold, collections, debt, estimate;
+    Color white;
+    Phase phase;
     bool oom;
 }
 
@@ -109,12 +119,6 @@ pub fn Value number(f64 n) {
 pub fn Value boolean(bool b) {
     Value v = { .kind = Kind.Boolean };
     v.data.boolean = b;
-    v
-}
-
-pub fn Value native_value(Native id) {
-    Value v = { .kind = Kind.Native };
-    v.data.native = id;
     v
 }
 
@@ -138,10 +142,6 @@ pub fn bool equal(Value a, Value b) {
         return a.data.boolean == b.data.boolean;
     case Kind.Number:
         return a.data.num == b.data.num;
-    case Kind.Text:
-        return a.data.obj == b.data.obj || text_bytes(a).eq(text_bytes(b));
-    case Kind.Native:
-        return a.data.native == b.data.native;
     default:
         return a.data.obj == b.data.obj;
     }
@@ -175,241 +175,562 @@ pub fn *Object object_alloc(*Heap h, ObjectKind kind, isize bytes) {
     if obj != null {
         mem_set(obj as *u8, 0, bytes);
         obj.kind = kind;
-        obj.bytes = bytes;
+        obj.color = h.white;
         obj.next = h.objects;
         h.objects = obj;
     }
     obj
 }
 
+fn resize_strings(*Heap h, isize n) {
+    **Object buckets = heap_alloc(h, n, sizeof(*Object)) as **Object;
+    if (buckets == null)
+        return;
+    mem_set(buckets as *u8, 0, n * sizeof(*Object));
+    for (isize i = 0; i < h.buckets; i += 1) {
+        *Object p = h.strings[i];
+        while p != null {
+            *Object next = p.next;
+            isize k = ((p as *Text).hash as isize) & (n - 1);
+            p.next = buckets[k];
+            buckets[k] = p;
+            p = next;
+        }
+    }
+    heap_free(h, h.strings as *u8, h.buckets * sizeof(*Object));
+    h.strings = buckets;
+    h.buckets = n;
+}
+
+// Lua's sampled hash and weak string table.
 pub fn Value make_text(*Heap h, Str a, Str b = Str()) {
     isize limit = (~0 as usize >> 1) as isize;
     if a.n > limit - sizeof(Text) - b.n {
         h.oom = true;
         return nil();
     }
-    *Text s = object_alloc(h, ObjectKind.Text, sizeof(Text) + a.n + b.n) as *Text;
+    isize n = a.n + b.n, step = (n >> 5) + 1;
+    u32 hash = n as u32;
+    for (isize i = n; i >= step; i -= step) {
+        u8 ch = if (i <= a.n) a.p[i - 1] else b.p[i - a.n - 1];
+        hash ^= (hash << 5) + (hash >> 2) + ch as u32;
+    }
+    if (h.buckets == 0)
+        resize_strings(h, 32);
+    if (h.oom)
+        return nil();
+    isize k = (hash as isize) & (h.buckets - 1);
+    for (*Object p = h.strings[k]; p != null; p = p.next) {
+        Str s = (p as *Text).bytes;
+        if s.n == n && s.slice(0, a.n).eq(a) && s.slice(a.n, n).eq(b) {
+            if ((p.color == Color.White || p.color == Color.Other) && p.color != h.white)
+                p.color = h.white;
+            return object_value(Kind.Text, p);
+        }
+    }
+    *Text s = heap_alloc(h, sizeof(Text) + n) as *Text;
     if (s == null)
         return nil();
-    *u8 p = &(s as *u8)[sizeof(Text)];
-    mem_move(p, a.p, a.n);
-    mem_move(&p[a.n], b.p, b.n);
-    isize n = a.n + b.n;
-    s.bytes = Str(p, n);
-
-    // FNV-1a (Fowler, Noll and Vo).
-    u32 hash = 2166136261;
-    for (isize i = 0; i < n; i += 1)
-        hash = (hash ^ p[i] as u32) * 16777619;
+    s.header = { .next = h.strings[k], .kind = ObjectKind.Text, .color = h.white };
+    *u8 data = &(s as *u8)[sizeof(Text)];
+    mem_move(data, a.p, a.n);
+    mem_move(&data[a.n], b.p, b.n);
+    s.bytes = Str(data, n);
     s.hash = hash;
+    h.strings[k] = &s.header;
+    h.interned += 1;
+    if (h.interned > h.buckets && h.phase != Phase.Strings)
+        resize_strings(h, h.buckets * 2);
     object_value(Kind.Text, &s.header)
 }
 
-fn u32 mix(u32 x) {
-    // MurmurHash3's 32-bit finalizer (Austin Appleby).
-    x = (x ^ (x >> 16)) * 0x85ebca6b;
-    x = (x ^ (x >> 13)) * 0xc2b2ae35;
-    x ^ (x >> 16)
+const isize MAX_ARRAY_BITS = 30;
+
+fn isize array_index(Value key) {
+    if key.kind == Kind.Number {
+        f64 n = key.data.num;
+        if (n >= 1.0 && n <= (1 as isize << MAX_ARRAY_BITS) as f64 && n == (n as i32) as f64)
+            return n as isize;
+    }
+    0
 }
 
-fn u32 key_hash(Value key) {
+fn *Node position(*Table t, Value key) {
+    u32 mask = (t.capacity - 1) as u32, hash;
     switch key.kind {
-    case Kind.Number:
-        u64 bits = bitcast(key.data.num);
-        if (key.data.num == 0.0)
-            return 0;
-        return mix((bits as u32) ^ ((bits >> 32) as u32));
     case Kind.Text:
-        return (key.data.obj as *Text).hash;
+        return &t.nodes[(key.data.obj as *Text).hash & mask];
     case Kind.Boolean:
-        return mix(key.data.boolean as u32);
-    case Kind.Native:
-        return mix(key.data.native as u32);
+        return &t.nodes[(key.data.boolean as u32) & mask];
+    case Kind.Number:
+        if (key.data.num == 0.0)
+            return t.nodes;
+        u64 bits = bitcast(key.data.num);
+        hash = (bits as u32) + ((bits >> 32) as u32);
+        break;
     default:
-        return mix((key.data.obj as usize >> 4) as u32);
+        hash = key.data.obj as usize as u32;
+        break;
     }
+    &t.nodes[hash % (mask | 1)]
 }
 
-fn *Entry find_entry(*Table t, Value key, u32 hash, bool insert) {
-    isize idx = (hash as usize & (t.cap - 1) as usize) as isize;
-    *Entry vacant;
-    while true {
-        *Entry e = &t.entries[idx];
-        if e.key.kind == Kind.Nil {
-            if (e.value.kind == Kind.Nil)
-                return if (vacant != null) vacant else e;
-            if (insert && vacant == null)
-                vacant = e;
-        } else if e.hash == hash && equal(e.key, key) {
-            return e;
-        }
-        idx = (idx + 1) & (t.cap - 1);
-    }
+fn *Node find_node(*Table t, Value key) {
+    if (t.capacity == 0 || key.kind == Kind.Nil)
+        return null;
+    for (*Node p = position(t, key); p != null; p = p.next)
+        if (equal(p.key, key))
+            return p;
+    null
+}
+
+pub fn Value get_num(*Table t, isize index) {
+    if (index > 0 && index <= t.size)
+        return t.array[index - 1];
+    *Node p = find_node(t, number(index as f64));
+    if (p != null)
+        return p.value;
+    nil()
 }
 
 pub fn Value lookup(*Table t, Value key) {
-    if (t.cap == 0 || key.kind == Kind.Nil)
+    if key.kind == Kind.Text && t.capacity != 0 {
+        for (*Node p = position(t, key); p != null; p = p.next)
+            if (p.key.kind == Kind.Text && p.key.data.obj == key.data.obj)
+                return p.value;
         return nil();
-    *Entry e = find_entry(t, key, key_hash(key), false);
-    if (e.key.kind == Kind.Nil)
-        return nil();
-    e.value
+    }
+    isize index = array_index(key);
+    if (index != 0 && index <= t.size)
+        return t.array[index - 1];
+    *Node p = find_node(t, key);
+    if (p != null)
+        return p.value;
+    nil()
 }
 
-fn bool rehash(*Heap h, *Table t, isize cap) {
-    *Entry entries = heap_alloc(h, cap, sizeof(Entry)) as *Entry;
-    if (entries == null)
+fn isize ceil_log(isize n) {
+    isize bits = 0;
+    for (n -= 1; n > 0; n >>= 1)
+        bits += 1;
+    bits
+}
+
+pub fn bool resize_table(*Heap h, *Table t, isize size, isize hash_size) {
+    if size > (1 as isize << MAX_ARRAY_BITS) || hash_size > (1 as isize << MAX_ARRAY_BITS) {
+        h.oom = true;
         return false;
-    *Entry old = t.entries;
-    isize old_cap = t.cap;
-    mem_set(entries as *u8, 0, cap * sizeof(Entry));
-    t.entries = entries;
-    t.cap = cap;
-    t.used = t.live;
-    for (isize i = 0; i < old_cap; i += 1)
-        if (old[i].key.kind != Kind.Nil)
-            *find_entry(t, old[i].key, old[i].hash, true) = old[i];
-    heap_free(h, old as *u8, old_cap * sizeof(Entry));
-    true
+    }
+    isize capacity = if (hash_size == 0) 0 else 1 << ceil_log(hash_size);
+    *Node nodes;
+    if capacity > 0 {
+        nodes = heap_alloc(h, capacity, sizeof(Node)) as *Node;
+        if (nodes == null)
+            return false;
+        for (isize i = 0; i < capacity; i += 1) {
+            nodes[i].next = null;
+            nodes[i].key.kind = Kind.Nil;
+            nodes[i].value.kind = Kind.Nil;
+        }
+    }
+    *Value array = t.array;
+    isize old_size = t.size, old_cap = t.capacity;
+    *Node old = t.nodes;
+    if size != old_size {
+        *Value data;
+        if size != 0 {
+            data = heap_alloc(h, size, sizeof(Value)) as *Value;
+            if data == null {
+                heap_free(h, nodes as *u8, capacity * sizeof(Node));
+                return false;
+            }
+            isize count = min(size, old_size);
+            mem_move(data as *u8, array as *u8, count * sizeof(Value));
+            for (isize i = count; i < size; i += 1)
+                data[i].kind = Kind.Nil;
+        }
+        t.array = data;
+        t.size = size;
+    }
+    t.nodes = nodes;
+    t.capacity = capacity;
+    t.last_free = capacity;
+    if size != old_size {
+        for (isize i = size; i < old_size; i += 1)
+            if (array[i].kind != Kind.Nil)
+                store(h, t, number((i + 1) as f64), array[i]);
+        heap_free(h, array as *u8, old_size * sizeof(Value));
+    }
+    for (isize i = old_cap; i > 0; i -= 1)
+        if (old[i - 1].value.kind != Kind.Nil)
+            store(h, t, old[i - 1].key, old[i - 1].value);
+    heap_free(h, old as *u8, old_cap * sizeof(Node));
+    !h.oom
+}
+
+pub fn *Table new_table(*Heap h, isize size, isize hash_size) {
+    *Table t = object_alloc(h, ObjectKind.Table, sizeof(Table)) as *Table;
+    if (t == null || !resize_table(h, t, size, hash_size))
+        return null;
+    t
+}
+
+// Choose the largest power-of-two array more than half occupied (Lua 5.1 ltable).
+fn bool rehash(*Heap h, *Table t, Value extra) {
+    [MAX_ARRAY_BITS + 1]isize counts;
+    isize total = 1, index = array_index(extra);
+    if (index > 0)
+        counts[ceil_log(index)] += 1;
+    isize bin = 0;
+    for (isize i = 0; i < t.size; i += 1) {
+        if (i == (1 << bin))
+            bin += 1;
+        if t.array[i].kind != Kind.Nil {
+            counts[bin] += 1;
+            total += 1;
+        }
+    }
+    for (isize i = 0; i < t.capacity; i += 1) {
+        if t.nodes[i].value.kind != Kind.Nil {
+            total += 1;
+            index = array_index(t.nodes[i].key);
+            if (index > 0)
+                counts[ceil_log(index)] += 1;
+        }
+    }
+    isize size = 0, used = 0, sum = 0;
+    for (isize i = 0; i < countof(counts) && (1 as isize << i) / 2 < total; i += 1) {
+        sum += counts[i];
+        if sum > (1 as isize << i) / 2 {
+            size = 1 << i;
+            used = sum;
+        }
+    }
+    resize_table(h, t, size, total - used)
+}
+
+// Brent's variation: move a displaced occupant back into its own chain.
+fn *Value new_key(*Heap h, *Table t, Value key) {
+    *Node p;
+    if (t.capacity != 0)
+        p = position(t, key);
+    if p == null || p.value.kind != Kind.Nil {
+        *Node vacant;
+        while t.last_free > 0 {
+            t.last_free -= 1;
+            if t.nodes[t.last_free].key.kind == Kind.Nil {
+                vacant = &t.nodes[t.last_free];
+                break;
+            }
+        }
+        if vacant == null {
+            if (!rehash(h, t, key))
+                return null;
+            return table_slot(h, t, key);
+        }
+        *Node other = position(t, p.key);
+        if other != p {
+            while (other.next != p)
+                other = other.next;
+            other.next = vacant;
+            *vacant = *p;
+            p.next = null;
+        } else {
+            vacant.next = p.next;
+            p.next = vacant;
+            p = vacant;
+        }
+    }
+    p.key = key;
+    barrier_back(h, t, key);
+    &p.value
+}
+
+fn *Value table_slot(*Heap h, *Table t, Value key) {
+    isize index = array_index(key);
+    if (index > 0 && index <= t.size)
+        return &t.array[index - 1];
+    *Node p = find_node(t, key);
+    if (p != null)
+        return &p.value;
+    new_key(h, t, key)
 }
 
 pub fn bool store(*Heap h, *Table t, Value key, Value v) {
     if (key.kind == Kind.Nil || (key.kind == Kind.Number && isnan(key.data.num)))
         return false;
-    u32 hash = key_hash(key);
-    *Entry e = if (t.cap == 0) null else find_entry(t, key, hash, true);
-    if v.kind == Kind.Nil {
-        if e != null && e.key.kind != Kind.Nil {
-            e.key = nil();
-            e.value = boolean(false);
-            t.live -= 1;
-        }
-        return true;
-    }
-    if e == null || e.key.kind == Kind.Nil {
-        if t.cap == 0 || t.used >= t.cap - t.cap / 4 {
-            isize cap = if (t.cap == 0) 8 else if (t.live < t.cap / 2) t.cap else t.cap * 2;
-            if (!rehash(h, t, cap))
-                return false;
-            e = find_entry(t, key, hash, true);
-        }
-        t.used += (e.value.kind == Kind.Nil) as isize;
-        t.live += 1;
-    }
-    *e = { .key = key, .value = v, .hash = hash };
+    *Value dest = table_slot(h, t, key);
+    if (dest == null)
+        return false;
+    *dest = v;
+    barrier_back(h, t, v);
     true
 }
 
 pub fn isize next_index(*Table t, Value key) {
     if (key.kind == Kind.Nil)
         return 0;
-    if (t.cap == 0)
-        return -1;
-    *Entry e = find_entry(t, key, key_hash(key), false);
-    if (e.key.kind == Kind.Nil)
-        return -1;
-    (e as usize - t.entries as usize) as isize / sizeof(Entry) + 1
+    isize index = array_index(key);
+    if (index > 0 && index <= t.size)
+        return index;
+    if (t.capacity != 0)
+        for (*Node p = position(t, key); p != null; p = p.next)
+            if (equal(p.key, key) || (p.key.kind == Kind.Dead && managed(key) &&
+                    p.key.data.obj == key.data.obj))
+                return t.size + (p as isize - t.nodes as isize) / sizeof(Node) + 1;
+    -1
 }
 
 pub fn f64 table_len(*Table t) {
-    f64 lo = 0.0, hi = 1.0;
-    // Beyond 2^53 adjacent integers are no longer distinct.
-    while hi < 0x20000000000000 as f64 && lookup(t, number(hi)).kind != Kind.Nil {
+    isize lo = 0, hi = t.size;
+    if hi == 0 || t.array[hi - 1].kind != Kind.Nil {
+        if (t.capacity == 0)
+            return hi as f64;
         lo = hi;
-        hi *= 2.0;
+        hi += 1;
+        while get_num(t, hi).kind != Kind.Nil {
+            lo = hi;
+            if hi >= (1 as isize << MAX_ARRAY_BITS) {
+                lo = 0;
+                while (get_num(t, lo + 1).kind != Kind.Nil)
+                    lo += 1;
+                return lo as f64;
+            }
+            hi *= 2;
+        }
     }
-    while hi - lo > 1.0 {
-        f64 mid = lo + floor((hi - lo) * 0.5);
-        if (lookup(t, number(mid)).kind == Kind.Nil)
+    while hi - lo > 1 {
+        isize mid = lo + (hi - lo) / 2;
+        if (get_num(t, mid).kind == Kind.Nil)
             hi = mid;
         else
             lo = mid;
     }
-    lo
+    lo as f64
 }
 
-pub fn mark_object(*Heap h, *Object obj) {
-    if obj != null && !obj.marked {
-        obj.marked = true;
-        obj.gray = h.gray;
-        h.gray = obj;
+fn bool managed(Value v) return v.kind == Kind.Text || v.kind == Kind.Table ||
+    v.kind == Kind.Closure || v.kind == Kind.Native;
+
+fn bool white(*Object p) return p.color == Color.White || p.color == Color.Other;
+
+fn mark(*Heap h, *Object p) {
+    if (!white(p))
+        return;
+    p.color = Color.Gray;
+    if (p.kind == ObjectKind.Text)
+        return;
+    if p.kind == ObjectKind.Cell {
+        *Cell cell = p as *Cell;
+        mark_value(h, *cell.ref);
+        if (cell.ref == &cell.value)
+            p.color = Color.Black;
+        return;
+    }
+    p.gray = h.gray;
+    h.gray = p;
+}
+
+fn mark_value(*Heap h, Value v) {
+    if (managed(v))
+        mark(h, v.data.obj);
+}
+
+pub fn barrier_back(*Heap h, *Table t, Value v) {
+    if t.header.color == Color.Black && managed(v) && white(v.data.obj) {
+        t.header.color = Color.Gray;
+        t.header.gray = h.again;
+        h.again = &t.header;
     }
 }
 
-pub fn mark_value(*Heap h, Value v) {
-    if (v.kind == Kind.Text || v.kind == Kind.Table || v.kind == Kind.Closure)
-        mark_object(h, v.data.obj);
+pub fn barrier(*Heap h, *Cell cell) {
+    if cell.header.color == Color.Black && managed(*cell.ref) && white(cell.ref.data.obj) {
+        if (h.phase == Phase.Mark)
+            mark_value(h, *cell.ref);
+        else
+            cell.header.color = h.white;
+    }
 }
 
-fn trace(*Heap h) {
-    while h.gray != null {
-        *Object obj = h.gray;
-        h.gray = obj.gray;
-        switch obj.kind {
-        case ObjectKind.Text:
-            break;
-        case ObjectKind.Table:
-            *Table t = obj as *Table;
-            for (isize i = 0; i < t.cap; i += 1) {
-                if t.entries[i].key.kind != Kind.Nil {
-                    mark_value(h, t.entries[i].key);
-                    mark_value(h, t.entries[i].value);
-                }
+fn isize object_size(*Object p) {
+    switch p.kind {
+    case ObjectKind.Table:
+        return sizeof(Table);
+    case ObjectKind.Proto:
+        return sizeof(Proto);
+    case ObjectKind.Text:
+        return sizeof(Text) + (p as *Text).bytes.n;
+    case ObjectKind.Cell:
+        return sizeof(Cell);
+    case ObjectKind.Native:
+        return sizeof(NativeClosure);
+    default:
+        return sizeof(Closure) + (p as *Closure).count * sizeof(*Cell);
+    }
+}
+
+fn isize propagate(*Heap h) {
+    *Object p = h.gray;
+    h.gray = p.gray;
+    p.color = Color.Black;
+    switch p.kind {
+    case ObjectKind.Table:
+        *Table t = p as *Table;
+        for (isize i = t.size; i > 0; i -= 1)
+            mark_value(h, t.array[i - 1]);
+        for (isize i = t.capacity; i > 0; i -= 1) {
+            *Node n = &t.nodes[i - 1];
+            if n.value.kind == Kind.Nil {
+                if (managed(n.key))
+                    n.key.kind = Kind.Dead;
+            } else {
+                mark_value(h, n.key);
+                mark_value(h, n.value);
             }
-            break;
-        case ObjectKind.Cell:
-            mark_value(h, (obj as *Cell).value);
-            break;
-        case ObjectKind.Closure:
-            *Closure c = obj as *Closure;
-            mark_object(h, &c.proto.header);
-            for (isize i = 0; i < c.proto.capture_count; i += 1)
-                mark_object(h, &c.cells[i].header);
-            break;
-        case ObjectKind.Proto:
-            *Proto p = obj as *Proto;
-            for (isize i = 0; i < p.constant_count; i += 1)
-                mark_value(h, p.constants[i]);
-            for (isize i = 0; i < p.child_count; i += 1)
-                mark_object(h, &p.children[i].header);
-            break;
         }
+        return sizeof(Table) + t.size * sizeof(Value) + t.capacity * sizeof(Node);
+    case ObjectKind.Native:
+        mark_value(h, (p as *NativeClosure).upvalue);
+        break;
+    case ObjectKind.Closure:
+        *Closure c = p as *Closure;
+        mark(h, &c.proto.header);
+        for (isize i = 0; i < c.proto.capture_count; i += 1)
+            mark(h, &c.cells[i].header);
+        break;
+    case ObjectKind.Proto:
+        *Proto proto = p as *Proto;
+        for (isize i = 0; i < proto.constant_count; i += 1)
+            mark_value(h, proto.constants[i]);
+        for (isize i = 0; i < proto.child_count; i += 1)
+            mark(h, &proto.children[i].header);
+        return sizeof(Proto) + proto.constant_count * sizeof(Value) +
+            proto.child_count * sizeof(*Proto) + proto.code_count * (sizeof(u32) + sizeof(i32));
     }
+    object_size(p)
 }
 
 fn release(*Heap h, *Object obj) {
     switch obj.kind {
     case ObjectKind.Table:
         *Table t = obj as *Table;
-        heap_free(h, t.entries as *u8, t.cap * sizeof(Entry));
+        heap_free(h, t.nodes as *u8, t.capacity * sizeof(Node));
+        heap_free(h, t.array as *u8, t.size * sizeof(Value));
         break;
     case ObjectKind.Proto:
         *Proto p = obj as *Proto;
-        heap_free(h, p.code as *u8, p.code_count * sizeof(Instruction));
+        heap_free(h, p.code as *u8, p.code_count * sizeof(u32));
+        heap_free(h, p.lines as *u8, p.code_count * sizeof(i32));
         heap_free(h, p.constants as *u8, p.constant_count * sizeof(Value));
         heap_free(h, p.children as *u8, p.child_count * sizeof(*Proto));
-        heap_free(h, p.captures as *u8, p.capture_count * sizeof(Capture));
         break;
-    default:
+    case ObjectKind.Text:
+        h.interned -= 1;
         break;
     }
-    heap_free(h, obj as *u8, obj.bytes);
+    heap_free(h, obj as *u8, object_size(obj));
 }
 
-pub fn sweep(*Heap h) {
-    trace(h);
-    **Object link = &h.objects;
-    while *link != null {
-        *Object obj = *link;
-        if obj.marked {
-            obj.marked = false;
-            link = &obj.next;
+fn **Object sweep_list(*Heap h, **Object link, isize count, bool all) {
+    while *link != null && count != 0 {
+        *Object p = *link;
+        if all || (white(p) && p.color != h.white) {
+            *link = p.next;
+            release(h, p);
         } else {
-            *link = obj.next;
-            release(h, obj);
+            p.color = h.white;
+            link = &p.next;
         }
+        count -= 1;
     }
-    isize limit = (~0 as usize >> 1) as isize;
-    h.threshold = max(64 * 1024, min(h.bytes, limit / 2) * 2);
-    h.collections += 1;
+    link
+}
+
+pub fn destroy(*Heap h) {
+    sweep_list(h, &h.objects, -1, true);
+    for (isize i = 0; i < h.buckets; i += 1)
+        sweep_list(h, &h.strings[i], -1, true);
+    heap_free(h, h.strings as *u8, h.buckets * sizeof(*Object));
+}
+
+fn roots(*Heap h, *Table globals, *Value stack, isize top, *Cell open) {
+    mark(h, &globals.header);
+    for (isize i = 0; i < top; i += 1)
+        mark_value(h, stack[i]);
+    for (*Cell cell = open; cell != null; cell = cell.next) {
+        mark(h, &cell.header);
+        mark_value(h, *cell.ref);
+    }
+}
+
+// Lua 5.1 lgc: rescan the stack and modified black tables before flipping white.
+fn isize step(*Heap h, *Table globals, *Value stack, isize top, *Cell open) {
+    switch h.phase {
+    case Phase.Pause:
+        h.again = null;
+        roots(h, globals, stack, top, open);
+        h.phase = Phase.Mark;
+        return top * sizeof(Value);
+    case Phase.Mark:
+        if (h.gray != null)
+            return propagate(h);
+        roots(h, globals, stack, top, open);
+        while (h.gray != null)
+            propagate(h);
+        h.gray = h.again;
+        h.again = null;
+        while (h.gray != null)
+            propagate(h);
+        h.white = if (h.white == Color.White) Color.Other else Color.White;
+        h.bucket = 0;
+        h.cursor = &h.objects;
+        h.estimate = h.bytes;
+        h.phase = Phase.Strings;
+        return 0;
+    case Phase.Strings:
+        isize before = h.bytes;
+        sweep_list(h, &h.strings[h.bucket], -1, false);
+        h.estimate -= before - h.bytes;
+        h.bucket += 1;
+        if (h.bucket == h.buckets)
+            h.phase = Phase.Sweep;
+        return 10;
+    default:
+        isize before = h.bytes;
+        h.cursor = sweep_list(h, h.cursor, 40, false);
+        h.estimate -= before - h.bytes;
+        if *h.cursor == null {
+            if (h.buckets > 64 && h.interned < h.buckets / 4)
+                resize_strings(h, h.buckets / 2);
+            h.phase = Phase.Pause;
+            h.collections += 1;
+            h.debt = 0;
+        }
+        return 400;
+    }
+}
+
+pub fn collect_step(*Heap h, *Table globals, *Value stack, isize top, *Cell open, bool full) {
+    if (full)
+        while (h.phase != Phase.Pause)
+            step(h, globals, stack, top, open);
+    else
+        h.debt += h.bytes - h.threshold;
+    isize budget = (1024 / 100) * 200;
+    while true {
+        budget -= step(h, globals, stack, top, open);
+        if h.phase == Phase.Pause {
+            h.threshold = min(h.estimate / 100, (~0 as usize >> 1) as isize / 200) * 200;
+            return;
+        }
+        if (!full && budget <= 0)
+            break;
+    }
+    if h.debt < 1024 {
+        h.threshold = h.bytes + 1024;
+    } else {
+        h.debt -= 1024;
+        h.threshold = h.bytes;
+    }
 }

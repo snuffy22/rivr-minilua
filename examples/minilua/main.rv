@@ -35,17 +35,50 @@ fn i64 clock_ns() {
     sec * 1000000000 + ns
 }
 
+fn dump_code(*Proto p) {
+    printf("function %d %d %d %d %d %d %d\n", p.params, p.vararg as isize, p.capture_count, p.slots,
+        p.code_count, p.constant_count, p.child_count);
+    for (isize i = 0; i < p.code_count; i += 1)
+        printf("%08x\n", p.code[i]);
+    for (isize i = 0; i < p.constant_count; i += 1) {
+        Value v = p.constants[i];
+        switch v.kind {
+        case Kind.Number:
+            u64 bits = bitcast(v.data.num);
+            printf("number %016x\n", bits);
+            break;
+        case Kind.Text:
+            Str s = text_bytes(v);
+            printf("string %d ", s.n);
+            write_all(stdout, s.p, s.n);
+            printf("\n");
+            break;
+        case Kind.Boolean:
+            printf("boolean %d\n", v.data.boolean as isize);
+            break;
+        default:
+            printf("nil\n");
+            break;
+        }
+    }
+    for (isize i = 0; i < p.child_count; i += 1)
+        dump_code(p.children[i]);
+}
+
 fn isize main(isize argc, **u8 argv) {
     isize first = 1;
-    bool timed;
+    bool timed, dump;
     if first < argc && Str(argv[first]).eq_c("--time") {
         timed = true;
+        first += 1;
+    } else if first < argc && Str(argv[first]).eq_c("--dump-bytecode") {
+        dump = true;
         first += 1;
     }
     if (first < argc && Str(argv[first]).eq_c("--"))
         first += 1;
     if first == argc {
-        fprintf(stderr, "usage: minilua [--time] [--] file.lua [args ...]\n");
+        fprintf(stderr, "usage: minilua [--time|--dump-bytecode] [--] file.lua [args ...]\n");
         return 2;
     }
 
@@ -56,7 +89,7 @@ fn isize main(isize argc, **u8 argv) {
         return 1;
     }
     Heap heap;
-    defer sweep(&heap);
+    defer destroy(&heap);
     Error err;
     *Proto proto = compile(&heap, source.view(), &err);
     if proto == null {
@@ -66,13 +99,18 @@ fn isize main(isize argc, **u8 argv) {
         return 1;
     }
 
+    if dump {
+        dump_code(proto);
+        return 0;
+    }
+
     VM vm;
     if !prepare(&vm, &heap, proto, argc - first, &argv[first]) {
         report(&vm.error, file);
         return 1;
     }
-    i64 start = if (timed) clock_ns() else -1;
     isize initial_collections = heap.collections;
+    i64 start = if (timed) clock_ns() else -1;
     bool ok = run(&vm);
     i64 end_ns = if (timed) clock_ns() else -1;
     if !ok {

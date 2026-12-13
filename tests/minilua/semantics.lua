@@ -134,3 +134,35 @@ local function args(...)
 end
 local first, second = args(...)
 assert(first == "first" and second == "second")
+
+-- Grow the register stack with live open upvalues, then close them on return.
+local function grow(n)
+    local function get() return n end
+    if n == 0 then return get end
+    local inner = grow(n - 1)
+    assert(get() == n and inner() == n - 1)
+    return get
+end
+assert(grow(80)() == 80)
+local function tailcall(n, ...)
+    if n == 0 then return ... end
+    return tailcall(n - 1, ...)
+end
+local p, q = tailcall(5000, 17, 19)
+assert(p == 17 and q == 19)
+
+-- A Lua iterator returns through the generic loop's branch.
+local function iter(t, i)
+    i = i + 1
+    if t[i] then return i, t[i] end
+end
+local dense = { [4096] = "sparse", tag = true }
+for i = 1, 512 do dense[i] = i * 2 end
+local sum = 0
+for i, v in iter, dense, 0 do
+    assert(v == 2 * i)
+    sum = sum + v
+end
+assert(sum == 512 * 513 and dense[4096] == "sparse" and dense.tag)
+for k in pairs(dense) do dense[k] = nil end
+assert(next(dense) == nil)

@@ -15,6 +15,7 @@ cmp "$out/gc.expect" "$out/gc.out"
 if [ -n "${MINILUA_REFERENCE:-}" ]; then
     timeout "$limit" "$MINILUA_REFERENCE" tests/minilua/semantics.lua first second
     timeout "$limit" "$MINILUA_REFERENCE" tests/minilua/bench.lua
+    timeout "$limit" "$@" tests/minilua/bench.lua
 fi
 
 reject() {

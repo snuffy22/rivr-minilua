@@ -10,29 +10,52 @@ import std.io;
 import std.string;
 import std.vector;
 
+const isize MIN_STACK = 20;
+
 struct Frame {
     *Closure closure;
-    isize pc, base, slots, varargs, results;
+    isize pc, func, base, limit, results;
+    bool iterator;
 }
 
 pub struct VM {
     *Heap heap;
     *Table globals;
     Error error;
-    isize line;
+    isize top, frame_capacity;
     Vec<Frame> frames;
-    Vec<Slot> locals;
-    Vec<Value> stack, varargs;
-    Vec<isize> marks;
+    Vec<Value> stack;
+    *Cell open_cells;
 }
 
-fn Value slot_value(*Slot slot) return if (slot.cell == null) slot.value else slot.cell.value;
+fn ensure(*VM vm, isize end) {
+    if (end <= vm.stack.len())
+        return;
+    *Value old = vm.stack.data();
+    isize size = max(end, vm.stack.len() * 2);
+    vm.stack.reserve(size);
+    vm.heap.bytes += (size - vm.stack.len()) * sizeof(Value);
+    while (vm.stack.len() < size)
+        vm.stack.push(nil());
+    if (vm.stack.data() != old)
+        for (*Cell cell = vm.open_cells; cell != null; cell = cell.next)
+            cell.ref = vm.stack.at(cell.slot);
+}
 
-fn local_set(*Slot slot, Value value) {
-    if (slot.cell == null)
-        slot.value = value;
-    else
-        slot.cell.value = value;
+fn push_frame(*VM vm, Frame f) {
+    if vm.frames.len() == vm.frame_capacity {
+        isize size = max(8, vm.frame_capacity * 2);
+        vm.frames.reserve(size);
+        vm.heap.bytes += (size - vm.frame_capacity) * sizeof(Frame);
+        vm.frame_capacity = size;
+    }
+    vm.frames.push(f);
+}
+
+fn push(*VM vm, Value v) {
+    ensure(vm, vm.top + 1);
+    *vm.stack.at(vm.top) = v;
+    vm.top += 1;
 }
 
 fn *Closure make_closure(*Heap h, *Proto proto) {
@@ -46,55 +69,84 @@ fn *Closure make_closure(*Heap h, *Proto proto) {
         sizeof(Closure) + count * sizeof(*Cell)) as *Closure;
     if c != null {
         c.proto = proto;
+        c.count = count;
         c.cells = &(c as *u8)[sizeof(Closure)] as **Cell;
     }
     c
 }
 
-fn bool new_closure(*VM vm, *Frame f, *Proto proto) {
+fn *Cell find_upvalue(*VM vm, isize slot) {
+    **Cell link = &vm.open_cells;
+    while *link != null && (*link).slot >= slot {
+        if ((*link).slot == slot)
+            return *link;
+        link = &(*link).next;
+    }
+    *Cell cell = object_alloc(vm.heap, ObjectKind.Cell, sizeof(Cell)) as *Cell;
+    if cell != null {
+        cell.slot = slot;
+        cell.ref = vm.stack.at(slot);
+        cell.next = *link;
+        *link = cell;
+    }
+    cell
+}
+
+fn close_upvalues(*VM vm, isize first) {
+    while vm.open_cells != null && vm.open_cells.slot >= first {
+        *Cell cell = vm.open_cells;
+        vm.open_cells = cell.next;
+        cell.value = *cell.ref;
+        cell.ref = &cell.value;
+        if cell.header.color == Color.Gray {
+            cell.header.color = Color.Black;
+            barrier(vm.heap, cell);
+        }
+    }
+}
+
+fn bool new_closure(*VM vm, *Frame f, *Proto proto, *Value dest) {
     *Closure c = make_closure(vm.heap, proto);
     if (c == null)
         return false;
     for (isize i = 0; i < proto.capture_count; i += 1) {
-        Capture up = proto.captures[i];
-        if up.local_slot {
-            *Slot s = vm.locals.at(f.slots + up.index);
-            if s.cell == null {
-                *Cell cell = object_alloc(vm.heap, ObjectKind.Cell, sizeof(Cell)) as *Cell;
-                if (cell == null)
-                    return false;
-                cell.value = s.value;
-                s.value = nil();
-                s.cell = cell;
-            }
-            c.cells[i] = s.cell;
-        } else {
-            c.cells[i] = f.closure.cells[up.index];
-        }
+        u32 binding = f.closure.proto.code[f.pc];
+        f.pc += 1;
+        isize index = arg_b(binding);
+        c.cells[i] = if (opcode(binding) == Op.GetUp) f.closure.cells[index] else find_upvalue(vm,
+            f.base + index);
+        if (c.cells[i] == null)
+            return false;
     }
-    vm.stack.push(object_value(Kind.Closure, &c.header));
+    *dest = object_value(Kind.Closure, &c.header);
     true
 }
 
-fn collect(*VM vm) {
-    *Heap h = vm.heap;
-    mark_object(h, &vm.globals.header);
+fn collect(*VM vm, bool full = true) {
+    // A callee can temporarily lower top below the caller's register window.
+    isize limit = vm.top;
     for (isize i = 0; i < vm.frames.len(); i += 1)
-        mark_object(h, &vm.frames.at(i).closure.header);
-    for (isize i = 0; i < vm.locals.len(); i += 1) {
-        *Slot s = vm.locals.at(i);
-        mark_value(h, s.value);
-        mark_object(h, s.cell as *Object);
-    }
-    for (isize i = 0; i < vm.stack.len(); i += 1)
-        mark_value(h, *vm.stack.at(i));
-    for (isize i = 0; i < vm.varargs.len(); i += 1)
-        mark_value(h, *vm.varargs.at(i));
-    sweep(h);
+        limit = max(limit, vm.frames.at(i).limit);
+    for (isize i = vm.top; i < limit; i += 1)
+        vm.stack.at(i).kind = Kind.Nil;
+    collect_step(vm.heap, vm.globals, vm.stack.data(), vm.top, vm.open_cells, full);
+}
+
+fn check_gc(*VM vm) {
+    if (vm.heap.bytes >= vm.heap.threshold)
+        collect(vm, false);
 }
 
 fn bool runtime_error(*VM vm, *u8 msg) {
-    fail(&vm.error, vm.line, msg);
+    isize line = 1;
+    for (isize i = vm.frames.len(); i > 0; i -= 1) {
+        *Frame f = vm.frames.at(i - 1);
+        if f.closure != null && f.pc > 0 {
+            line = f.closure.proto.lines[f.pc - 1] as isize;
+            break;
+        }
+    }
+    fail(&vm.error, line, msg);
     false
 }
 
@@ -216,34 +268,26 @@ fn Value compare(*VM vm, Op op, Value a, Value b) {
         runtime_error(vm, "attempt to compare incompatible values");
         return nil();
     }
-    switch op {
-    case Op.Lt:
+    if (op == Op.Lt)
         return boolean(a.data.num < b.data.num);
-    case Op.Le:
-        return boolean(a.data.num <= b.data.num);
-    case Op.Gt:
-        return boolean(a.data.num > b.data.num);
-    default:
-        return boolean(a.data.num >= b.data.num);
-    }
+    boolean(a.data.num <= b.data.num)
 }
 
-fn Value binary(*VM vm, Op op, Value a, Value b) {
-    switch op {
-    case Op.Eq:
-        return boolean(equal(a, b));
-    case Op.Ne:
-        return boolean(!equal(a, b));
-    case Op.Concat:
-        return concat(vm, a, b);
-    case Op.Lt, Op.Le, Op.Gt, Op.Ge:
-        return compare(vm, op, a, b);
-    }
-    f64 x, bool x_ok = as_number(a);
-    f64 y, bool y_ok = as_number(b);
-    if !x_ok || !y_ok {
-        runtime_error(vm, "attempt to perform arithmetic on a non-number value");
-        return nil();
+// The C VM expands arith_op once per opcode.
+inline fn Value arithmetic(*VM vm, Op op, Value a, Value b) {
+    f64 x, y;
+    if a.kind == Kind.Number && b.kind == Kind.Number {
+        x = a.data.num;
+        y = b.data.num;
+    } else {
+        f64 left, bool x_ok = as_number(a);
+        f64 right, bool y_ok = as_number(b);
+        if !x_ok || !y_ok {
+            runtime_error(vm, "attempt to perform arithmetic on a non-number value");
+            return nil();
+        }
+        x = left;
+        y = right;
     }
     switch op {
     case Op.Add:
@@ -283,11 +327,12 @@ fn bool unpack(*VM vm, Value t, Value first, Value last) {
         return runtime_error(vm, "unpack indices must be finite numbers in range");
     i64 end = hi as i64;
     for (i64 i = lo as i64; i <= end; i += 1)
-        vm.stack.push(lookup(t.data.obj as *Table, number(i as f64)));
+        push(vm, lookup(t.data.obj as *Table, number(i as f64)));
     true
 }
 
-fn bool native_call(*VM vm, Native id, isize base, isize n) {
+fn bool native_call(*VM vm, *NativeClosure closure, isize base, isize n) {
+    Native id = closure.id;
     Value a = argument(vm, base, n, 0), b = argument(vm, base, n, 1);
     switch id {
     case Native.Assert:
@@ -296,7 +341,7 @@ fn bool native_call(*VM vm, Native id, isize base, isize n) {
             return runtime_error(vm, "assertion failed");
         }
         for (isize i = 0; i < n; i += 1)
-            vm.stack.push(*vm.stack.at(base + i));
+            push(vm, *vm.stack.at(base + i));
         return true;
     case Native.Error:
         vm.error.detail = a;
@@ -304,20 +349,20 @@ fn bool native_call(*VM vm, Native id, isize base, isize n) {
     case Native.Type:
         if (n == 0)
             return runtime_error(vm, "type expects a value");
-        vm.stack.push(make_text(vm.heap, Str(type_name(a))));
+        push(vm, make_text(vm.heap, Str(type_name(a))));
         return true;
     case Native.ToNumber:
         if (b.kind != Kind.Nil && (b.kind != Kind.Number || b.data.num != 10.0))
             return runtime_error(vm, "tonumber supports only base 10");
         f64 num, bool ok = as_number(a);
-        vm.stack.push(if (ok) number(num) else nil());
+        push(vm, if (ok) number(num) else nil());
         return true;
     case Native.ToString:
         if (n == 0)
             return runtime_error(vm, "tostring expects a value");
         String s;
         stringify(&s, a);
-        vm.stack.push(make_text(vm.heap, s.view()));
+        push(vm, make_text(vm.heap, s.view()));
         return true;
     case Native.Print:
         for (isize i = 0; i < n; i += 1) {
@@ -331,13 +376,13 @@ fn bool native_call(*VM vm, Native id, isize base, isize n) {
         return true;
     case Native.Collect:
         if a.kind == Kind.Text && text_bytes(a).eq_c("count") {
-            vm.stack.push(number(vm.heap.bytes as f64 / 1024.0));
+            push(vm, number(vm.heap.bytes as f64 / 1024.0));
             return true;
         }
         if (a.kind != Kind.Nil && (a.kind != Kind.Text || !text_bytes(a).eq_c("collect")))
             return runtime_error(vm, "unsupported collectgarbage operation");
         collect(vm);
-        vm.stack.push(number(0.0));
+        push(vm, number(0.0));
         return true;
     }
     if (a.kind != Kind.Table)
@@ -348,42 +393,50 @@ fn bool native_call(*VM vm, Native id, isize base, isize n) {
         isize i = next_index(t, b);
         if (i < 0)
             return runtime_error(vm, "invalid key to next");
-        for (; i < t.cap; i += 1) {
-            if t.entries[i].key.kind != Kind.Nil {
-                vm.stack.push(t.entries[i].key);
-                vm.stack.push(t.entries[i].value);
+        for (; i < t.size; i += 1) {
+            if t.array[i].kind != Kind.Nil {
+                push(vm, number((i + 1) as f64));
+                push(vm, t.array[i]);
                 return true;
             }
         }
-        vm.stack.push(nil());
+        for (i -= t.size; i < t.capacity; i += 1) {
+            if t.nodes[i].value.kind != Kind.Nil {
+                push(vm, t.nodes[i].key);
+                push(vm, t.nodes[i].value);
+                return true;
+            }
+        }
+        push(vm, nil());
         break;
     case Native.Pairs, Native.IPairs:
-        vm.stack.push(native_value(if (id == Native.Pairs) Native.Next else Native.INext));
-        vm.stack.push(a);
-        vm.stack.push(if (id == Native.Pairs) nil() else number(0.0));
+        push(vm, closure.upvalue);
+        push(vm, a);
+        push(vm, if (id == Native.Pairs) nil() else number(0.0));
         break;
     case Native.INext:
         f64 i, bool ok = as_number(b);
         if (!ok)
             return runtime_error(vm, "ipairs index must be a number");
-        Value key = number(i + 1.0);
-        Value v = lookup(t, key);
+        isize index = (i as i32) as isize + 1;
+        Value key = number(index as f64);
+        Value v = get_num(t, index);
         if v.kind != Kind.Nil {
-            vm.stack.push(key);
-            vm.stack.push(v);
+            push(vm, key);
+            push(vm, v);
         }
         break;
     case Native.RawGet:
         if (n < 2)
             return runtime_error(vm, "rawget expects a key");
-        vm.stack.push(lookup(t, b));
+        push(vm, lookup(t, b));
         break;
     case Native.RawSet:
         if (n < 3)
             return runtime_error(vm, "rawset expects a value");
         if (!set_key(vm, a, b, argument(vm, base, n, 2)))
             return false;
-        vm.stack.push(a);
+        push(vm, a);
         break;
     default:
         return unpack(vm, a, b, argument(vm, base, n, 2));
@@ -392,217 +445,318 @@ fn bool native_call(*VM vm, Native id, isize base, isize n) {
 }
 
 fn move_results(*VM vm, isize dest, isize source, isize wanted) {
-    isize available = vm.stack.len() - source;
+    isize available = vm.top - source;
     isize n = if (wanted < 0) available else min(available, wanted);
     for (isize i = 0; i < n; i += 1)
         *vm.stack.at(dest + i) = *vm.stack.at(source + i);
-    vm.stack.truncate(dest + n);
     for (; n < wanted; n += 1)
-        vm.stack.push(nil());
+        vm.stack.at(dest + n).kind = Kind.Nil;
+    vm.top = dest + n;
 }
 
-fn open_frame(*VM vm, *Closure closure, isize base, isize n, isize results) {
+fn open_frame(*VM vm, *Closure closure, isize func, isize results, bool iterator) {
     *Proto proto = closure.proto;
-    Frame f = { .closure = closure, .base = base, .slots = vm.locals.len(),
-        .varargs = vm.varargs.len(), .results = results };
-    for (isize i = 0; i < proto.slots; i += 1)
-        vm.locals.push({ .value = if (i < proto.params) argument(vm, base + 1, n, i) else nil() });
-    if (proto.vararg)
-        for (isize i = proto.params; i < n; i += 1)
-            vm.varargs.push(*vm.stack.at(base + 1 + i));
-    vm.stack.truncate(base);
-    vm.frames.push(f);
+    isize base = func + 1;
+    isize n = vm.top - base;
+    ensure(vm, vm.top + proto.params + proto.slots);
+    if proto.vararg {
+        for (; n < proto.params; n += 1)
+            push(vm, nil());
+        base = vm.top;
+        for (isize i = 0; i < proto.params; i += 1) {
+            push(vm, *vm.stack.at(func + 1 + i));
+            vm.stack.at(func + 1 + i).kind = Kind.Nil;
+        }
+    } else if n > proto.params {
+        vm.top = base + proto.params;
+    }
+    isize limit = base + proto.slots;
+    for (; vm.top < limit; vm.top += 1)
+        vm.stack.at(vm.top).kind = Kind.Nil;
+    push_frame(vm, { .closure = closure, .func = func, .base = base, .limit = limit,
+        .results = results, .iterator = iterator });
 }
 
-fn bool call(*VM vm, isize results) {
-    isize base = vm.marks.pop() - 1;
-    isize top = vm.stack.len(), n = top - base - 1;
-    Value f = *vm.stack.at(base);
-    if f.kind == Kind.Closure {
-        open_frame(vm, f.data.obj as *Closure, base, n, results);
+fn finish_iterator(*VM vm, *Frame f, isize dest) {
+    check_gc(vm);
+    vm.top = f.limit;
+    if vm.stack.at(dest).kind != Kind.Nil {
+        *vm.stack.at(dest - 1) = *vm.stack.at(dest);
+        f.pc += arg_bx(f.closure.proto.code[f.pc]) - JUMP_BIAS;
+    }
+    f.pc += 1;
+}
+
+fn bool call(*VM vm, isize func, isize wanted, bool iterator, bool tail) {
+    Value callee = *vm.stack.at(func);
+    if callee.kind == Kind.Closure {
+        if tail {
+            Frame old = vm.frames.pop();
+            close_upvalues(vm, old.base);
+            for (isize i = 0; i < vm.top - func; i += 1)
+                *vm.stack.at(old.func + i) = *vm.stack.at(func + i);
+            vm.top -= func - old.func;
+            func = old.func;
+            wanted = old.results;
+            iterator = old.iterator;
+        }
+        open_frame(vm, callee.data.obj as *Closure, func, wanted, iterator);
         return true;
     }
-    if (f.kind != Kind.Native)
+    if (callee.kind != Kind.Native)
         return runtime_error(vm, "attempt to call a non-function value");
-    if (!native_call(vm, f.data.native, base + 1, n))
+    isize source = vm.top, limit = source + MIN_STACK;
+    ensure(vm, limit);
+    push_frame(vm, { .func = func, .base = func + 1, .limit = limit, .results = wanted });
+    if (!native_call(vm, callee.data.obj as *NativeClosure, func + 1, source - func - 1))
         return false;
-    move_results(vm, base, top, results);
+    Frame done = vm.frames.pop();
+    if (vm.heap.oom)
+        return runtime_error(vm, "out of memory");
+    move_results(vm, done.func, source, done.results);
+    *Frame f = vm.frames.at(vm.frames.len() - 1);
+    if (iterator)
+        finish_iterator(vm, f, func);
+    else if (wanted >= 0)
+        vm.top = f.limit;
     true
 }
 
-fn bool for_prep(*VM vm, *Slot p) {
-    f64 step, bool step_ok = as_number(vm.stack.pop());
-    f64 limit, bool limit_ok = as_number(vm.stack.pop());
-    f64 first, bool first_ok = as_number(vm.stack.pop());
-    if (!first_ok || !limit_ok || !step_ok)
-        return runtime_error(vm, "numeric for bounds and step must be numbers");
-    p[0].value = number(first - step);
-    p[1].value = number(limit);
-    p[2].value = number(step);
-    true
+fn isize decode_size(isize hint) {
+    isize exponent = hint >> 3;
+    if (exponent == 0)
+        return hint;
+    ((hint & 7) + 8) << (exponent - 1)
 }
 
-fn bool for_test(*Slot p, *Slot variable) {
-    f64 step = p[2].value.data.num, limit = p[1].value.data.num;
-    f64 index = p[0].value.data.num + step;
-    if if (step > 0.0) index <= limit else limit <= index {
-        p[0].value = number(index);
-        *variable = { .value = p[0].value };
-        return true;
+fn *Value rk(*Value base, *Value constants, isize index) {
+    if (index >= RK)
+        return &constants[index - RK];
+    &base[index]
+}
+
+fn bool for_prep(*VM vm, *Value p) {
+    for (isize i = 0; i < 3; i += 1) {
+        f64 n, bool ok = as_number(p[i]);
+        if (!ok)
+            return runtime_error(vm, "numeric for bounds and step must be numbers");
+        p[i] = number(n);
     }
-    false
+    p[0].data.num -= p[2].data.num;
+    true
 }
 
 pub fn bool run(*VM vm) {
-    while !vm.frames.empty() && vm.error.message == null && !vm.heap.oom {
-        if (vm.heap.bytes >= vm.heap.threshold)
-            collect(vm);
+    reentry: while !vm.frames.empty() {
         *Frame f = vm.frames.at(vm.frames.len() - 1);
         *Proto p = f.closure.proto;
-        *Instruction code = &p.code[f.pc];
-        f.pc += 1;
-        vm.line = code.line;
-        isize a = code.a, b = code.b;
-        switch code.op {
-        case Op.Constant:
-            vm.stack.push(p.constants[a]);
-            break;
-        case Op.Nil:
-            vm.stack.push(nil());
-            break;
-        case Op.GetLocal:
-            vm.stack.push(slot_value(vm.locals.at(f.slots + a)));
-            break;
-        case Op.NewLocal:
-            *vm.locals.at(f.slots + a) = { .value = vm.stack.pop() };
-            break;
-        case Op.SetLocal:
-            local_set(vm.locals.at(f.slots + a), vm.stack.pop());
-            break;
-        case Op.Clear:
-            if (a < b)
-                mem_set(vm.locals.at(f.slots + a) as *u8, 0, (b - a) * sizeof(Slot));
-            break;
-        case Op.GetUp:
-            vm.stack.push(f.closure.cells[a].value);
-            break;
-        case Op.SetUp:
-            f.closure.cells[a].value = vm.stack.pop();
-            break;
-        case Op.GetGlobal:
-            vm.stack.push(lookup(vm.globals, p.constants[a]));
-            break;
-        case Op.SetGlobal:
-            if (!store(vm.heap, vm.globals, p.constants[a], vm.stack.pop()))
-                return runtime_error(vm, "cannot set global");
-            break;
-        case Op.Table:
-            *Object t = object_alloc(vm.heap, ObjectKind.Table, sizeof(Table));
-            if (t == null)
-                return runtime_error(vm, "out of memory");
-            vm.stack.push(object_value(Kind.Table, t));
-            break;
-        case Op.GetIndex:
-            Value key = vm.stack.pop(), t = vm.stack.pop();
-            vm.stack.push(get_key(vm, t, key));
-            break;
-        case Op.SetIndex:
-            Value t, key, value;
-            if a == 0 {
-                value = vm.stack.pop();
-                key = vm.stack.pop();
-                t = vm.stack.pop();
-            } else {
-                key = vm.stack.pop();
-                t = vm.stack.pop();
-                value = vm.stack.pop();
-            }
-            if (!set_key(vm, t, key, value))
-                return false;
-            break;
-        case Op.SetList:
-            isize first = vm.marks.pop();
-            Value t = *vm.stack.at(first - 1);
-            for (isize i = first; i < vm.stack.len(); i += 1)
-                if (!set_key(vm, t, number((a + (i - first)) as f64), *vm.stack.at(i)))
+        *Value base = vm.stack.at(f.base), constants = p.constants;
+        isize pc = f.pc;
+        while true {
+            u32 i = p.code[pc];
+            pc += 1;
+            Op op = opcode(i);
+            isize a = arg_a(i), b = arg_b(i), k = arg_c(i);
+            *Value ra = &base[a];
+            switch op {
+            case Op.Move:
+                *ra = base[b];
+                continue;
+            case Op.Constant:
+                *ra = constants[arg_bx(i)];
+                continue;
+            case Op.Bool:
+                *ra = boolean(b != 0);
+                pc += k;
+                continue;
+            case Op.Nil:
+                for (isize j = a; j <= b; j += 1)
+                    base[j].kind = Kind.Nil;
+                continue;
+            case Op.GetUp:
+                *ra = *f.closure.cells[b].ref;
+                continue;
+            case Op.SetUp:
+                *f.closure.cells[b].ref = *ra;
+                barrier(vm.heap, f.closure.cells[b]);
+                continue;
+            case Op.GetGlobal:
+                *ra = lookup(vm.globals, constants[arg_bx(i)]);
+                continue;
+            case Op.SetGlobal:
+                f.pc = pc;
+                if (!store(vm.heap, vm.globals, constants[arg_bx(i)], *ra))
+                    return runtime_error(vm, "cannot set global");
+                break;
+            case Op.Table:
+                f.pc = pc;
+                *Table t = new_table(vm.heap, decode_size(b), decode_size(k));
+                if (t == null)
+                    return runtime_error(vm, "out of memory");
+                *ra = object_value(Kind.Table, &t.header);
+                check_gc(vm);
+                break;
+            case Op.GetIndex, Op.Method:
+                f.pc = pc;
+                Value receiver = base[b], key = *rk(base, constants, k);
+                if (op == Op.Method)
+                    ra[1] = receiver;
+                *ra = get_key(vm, receiver, key);
+                break;
+            case Op.SetIndex:
+                f.pc = pc;
+                if (!set_key(vm, *ra, *rk(base, constants, b), *rk(base, constants, k)))
                     return false;
-            vm.stack.truncate(first);
-            break;
-        case Op.Closure:
-            if (!new_closure(vm, f, p.children[a]))
+                continue;
+            case Op.SetList:
+                f.pc = pc;
+                *Table t = ra.data.obj as *Table;
+                if b == 0 {
+                    b = vm.top - f.base - a - 1;
+                    vm.top = f.limit;
+                }
+                if k == 0 {
+                    k = p.code[pc] as isize;
+                    pc += 1;
+                }
+                isize last = (k - 1) * LIST_BATCH + b;
+                if (last > t.size && !resize_table(vm.heap, t, last, t.capacity))
+                    return runtime_error(vm, "out of memory");
+                for (; b > 0; b -= 1) {
+                    last -= 1;
+                    t.array[last] = ra[b];
+                    barrier_back(vm.heap, t, ra[b]);
+                }
+                break;
+            case Op.Closure:
+                f.pc = pc;
+                if (!new_closure(vm, f, p.children[arg_bx(i)], ra))
+                    return runtime_error(vm, "out of memory");
+                pc = f.pc;
+                check_gc(vm);
+                break;
+            case Op.Close:
+                close_upvalues(vm, f.base + a);
+                continue;
+            case Op.Call, Op.TailCall:
+                f.pc = pc;
+                if (b != 0)
+                    vm.top = f.base + a + b;
+                if (!call(vm, f.base + a, k - 1, false, op == Op.TailCall))
+                    return false;
+                continue reentry;
+            case Op.Vararg:
+                isize n = f.base - f.func - p.params - 1;
+                if b == 0 {
+                    b = n + 1;
+                    vm.top = f.base + a + n;
+                    ensure(vm, vm.top);
+                    base = vm.stack.at(f.base);
+                    ra = &base[a];
+                }
+                for (isize j = 0; j < b - 1; j += 1)
+                    ra[j] = if (j < n) *vm.stack.at(f.base - n + j) else nil();
+                continue;
+            case Op.Return:
+                if (b != 0)
+                    vm.top = f.base + a + b - 1;
+                if (vm.open_cells != null)
+                    close_upvalues(vm, f.base);
+                Frame done = vm.frames.pop();
+                move_results(vm, done.func, done.base + a, done.results);
+                if (vm.frames.empty())
+                    return true;
+                *Frame caller = vm.frames.at(vm.frames.len() - 1);
+                if (done.iterator)
+                    finish_iterator(vm, caller, done.func);
+                else if (done.results >= 0)
+                    vm.top = caller.limit;
+                continue reentry;
+            case Op.Jump:
+                pc += arg_bx(i) - JUMP_BIAS;
+                continue;
+            case Op.Test, Op.TestSet:
+                Value v = if (op == Op.Test) *ra else base[b];
+                if truth(v) == (k != 0) {
+                    if (op == Op.TestSet)
+                        *ra = v;
+                    pc += arg_bx(p.code[pc]) - JUMP_BIAS;
+                }
+                pc += 1;
+                continue;
+            case Op.Eq, Op.Lt, Op.Le:
+                f.pc = pc;
+                Value left = *rk(base, constants, b), right = *rk(base, constants, k);
+                bool yes = if (op == Op.Eq) equal(left, right) else compare(vm, op, left,
+                    right).data.boolean;
+                if (yes == (a != 0))
+                    pc += arg_bx(p.code[pc]) - JUMP_BIAS;
+                pc += 1;
+                break;
+            case Op.ForPrep:
+                f.pc = pc;
+                if (!for_prep(vm, ra))
+                    return false;
+                pc += arg_bx(i) - JUMP_BIAS;
+                continue;
+            case Op.ForLoop:
+                f64 step = ra[2].data.num, index = ra[0].data.num + step, limit = ra[1].data.num;
+                if if (step > 0.0) index <= limit else limit <= index {
+                    pc += arg_bx(i) - JUMP_BIAS;
+                    ra[0] = number(index);
+                    ra[3] = number(index);
+                }
+                continue;
+            case Op.TForLoop:
+                f.pc = pc;
+                ra[5] = ra[2];
+                ra[4] = ra[1];
+                ra[3] = ra[0];
+                vm.top = f.base + a + 6;
+                if (!call(vm, f.base + a + 3, k, true, false))
+                    return false;
+                continue reentry;
+            case Op.Not, Op.Neg, Op.Len:
+                f.pc = pc;
+                *ra = unary(vm, op, base[b]);
+                break;
+            case Op.Concat:
+                f.pc = pc;
+                *ra = concat(vm, base[b], base[k]);
+                check_gc(vm);
+                break;
+            case Op.Add:
+                f.pc = pc;
+                *ra = arithmetic(vm, Op.Add, *rk(base, constants, b), *rk(base, constants, k));
+                break;
+            case Op.Sub:
+                f.pc = pc;
+                *ra = arithmetic(vm, Op.Sub, *rk(base, constants, b), *rk(base, constants, k));
+                break;
+            case Op.Mul:
+                f.pc = pc;
+                *ra = arithmetic(vm, Op.Mul, *rk(base, constants, b), *rk(base, constants, k));
+                break;
+            case Op.Div:
+                f.pc = pc;
+                *ra = arithmetic(vm, Op.Div, *rk(base, constants, b), *rk(base, constants, k));
+                break;
+            case Op.Mod:
+                f.pc = pc;
+                *ra = arithmetic(vm, Op.Mod, *rk(base, constants, b), *rk(base, constants, k));
+                break;
+            case Op.Pow:
+                f.pc = pc;
+                *ra = arithmetic(vm, Op.Pow, *rk(base, constants, b), *rk(base, constants, k));
+                break;
+            }
+            if (vm.error.message != null)
+                return false;
+            if (vm.heap.oom)
                 return runtime_error(vm, "out of memory");
-            break;
-        case Op.Dup:
-            vm.stack.push(*vm.stack.at(vm.stack.len() - 1));
-            break;
-        case Op.Mark:
-            vm.marks.push(vm.stack.len());
-            break;
-        case Op.Adjust:
-            isize base = vm.marks.pop();
-            move_results(vm, base, base, a);
-            break;
-        case Op.Method:
-            Value receiver = vm.stack.pop();
-            vm.stack.push(get_key(vm, receiver, p.constants[a]));
-            vm.marks.push(vm.stack.len());
-            vm.stack.push(receiver);
-            break;
-        case Op.Call:
-            if (!call(vm, b))
-                return false;
-            break;
-        case Op.Vararg:
-            isize count = vm.varargs.len() - f.varargs;
-            if (b >= 0)
-                count = min(count, b);
-            for (isize i = 0; i < count; i += 1)
-                vm.stack.push(*vm.varargs.at(f.varargs + i));
-            for (; count < b; count += 1)
-                vm.stack.push(nil());
-            break;
-        case Op.Return:
-            move_results(vm, f.base, vm.marks.pop(), f.results);
-            vm.locals.truncate(f.slots);
-            vm.varargs.truncate(f.varargs);
-            vm.frames.pop();
-            break;
-        case Op.Jump:
-            f.pc = a;
-            break;
-        case Op.JumpFalse:
-            if (!truth(vm.stack.pop()))
-                f.pc = a;
-            break;
-        case Op.JumpNil:
-            if (vm.stack.pop().kind == Kind.Nil)
-                f.pc = a;
-            break;
-        case Op.KeepFalse, Op.KeepTrue:
-            if (truth(*vm.stack.at(vm.stack.len() - 1)) == (code.op == Op.KeepTrue))
-                f.pc = a;
-            else
-                vm.stack.pop();
-            break;
-        case Op.ForPrep:
-            if (!for_prep(vm, vm.locals.at(f.slots + a)))
-                return false;
-            break;
-        case Op.ForTest:
-            vm.stack.push(boolean(for_test(vm.locals.at(f.slots + a), vm.locals.at(f.slots + b))));
-            break;
-        case Op.Not, Op.Len, Op.Neg:
-            vm.stack.push(unary(vm, code.op, vm.stack.pop()));
-            break;
-        default:
-            Value right = vm.stack.pop(), left = vm.stack.pop();
-            vm.stack.push(binary(vm, code.op, left, right));
-            break;
         }
     }
-    if (vm.heap.oom)
-        return runtime_error(vm, "out of memory");
-    vm.error.message == null
+    true
 }
 
 struct Builtin {
@@ -620,6 +774,16 @@ const [13]Builtin BUILTINS = [
     { .name = "collectgarbage", .id = Native.Collect },
 ];
 
+fn Value native_value(*Heap h, Native id) {
+    *NativeClosure c = object_alloc(h, ObjectKind.Native, sizeof(NativeClosure)) as *NativeClosure;
+    if (c == null)
+        return nil();
+    c.id = id;
+    if (id == Native.Pairs || id == Native.IPairs)
+        c.upvalue = native_value(h, if (id == Native.Pairs) Native.Next else Native.INext);
+    object_value(Kind.Native, &c.header)
+}
+
 fn bool global(*VM vm, *u8 name, Value v) {
     Value key = make_text(vm.heap, Str(name));
     !vm.heap.oom && store(vm.heap, vm.globals, key, v)
@@ -627,9 +791,9 @@ fn bool global(*VM vm, *u8 name, Value v) {
 
 pub fn bool prepare(*VM vm, *Heap h, *Proto proto, isize n, **u8 args) {
     vm.heap = h;
-    vm.line = 1;
-    vm.globals = object_alloc(h, ObjectKind.Table, sizeof(Table)) as *Table;
-    *Table arg = object_alloc(h, ObjectKind.Table, sizeof(Table)) as *Table;
+    ensure(vm, 2 * MIN_STACK + 5);
+    vm.globals = new_table(h, 0, 0);
+    *Table arg = new_table(h, 0, 0);
     *Closure main = make_closure(h, proto);
     if (h.oom)
         return runtime_error(vm, "out of memory");
@@ -638,17 +802,17 @@ pub fn bool prepare(*VM vm, *Heap h, *Proto proto, isize n, **u8 args) {
             !global(vm, "arg", object_value(Kind.Table, &arg.header)))
         return runtime_error(vm, "out of memory");
     for (isize i = 0; i < countof(BUILTINS); i += 1)
-        if (!global(vm, BUILTINS[i].name, native_value(BUILTINS[i].id)))
+        if (!global(vm, BUILTINS[i].name, native_value(h, BUILTINS[i].id)))
             return runtime_error(vm, "out of memory");
-    vm.stack.push(object_value(Kind.Closure, &main.header));
+    push(vm, object_value(Kind.Closure, &main.header));
     for (isize i = 0; i < n; i += 1) {
         Value v = make_text(h, Str(args[i]));
         if (h.oom || !store(h, arg, number(i as f64), v))
             return runtime_error(vm, "out of memory");
         if (i > 0)
-            vm.stack.push(v);
+            push(vm, v);
     }
-    open_frame(vm, main, 0, n - 1, 0);
+    open_frame(vm, main, 0, 0, false);
     collect(vm);
     true
 }

@@ -34,9 +34,11 @@ Licensed under the GNU General Public License, version 2 ([COPYING](COPYING)).
 ## MiniLua script runner
 
 `make minilua` builds a standalone Lua 5.1 subset interpreter written in
-rivr. Run a source file with `build/minilua file.lua`. The
-[MiniLua example](examples/minilua/README.md) describes the language
-subset, tests and VM benchmark.
+rivr. Run a source file with `build/minilua file.lua`. On the host,
+`make bench-minilua` compares register bytecode and constants with the
+pinned C MiniLua, then times both VMs over the same script. The
+[MiniLua example](examples/minilua/README.md) describes the supported
+subset, tests, timing boundaries and runtime differences.
 
 ## Targets
 
