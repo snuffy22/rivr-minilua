@@ -37,6 +37,18 @@ static long long clock_ns(void) {
     return ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
 
+static long long start;
+static double rounds;
+
+static int bench_elapsed(lua_State *L) {
+    long long now = clock_ns();
+    if (start < 0 || now < start)
+        return luaL_error(L, "monotonic clock unavailable");
+    rounds = luaL_checknumber(L, 1);
+    lua_pushnumber(L, (now - start) / 1e6);
+    return 1;
+}
+
 static void execute(lua_State *L, void *data) {
     if (luaD_precall(L, L->top - 1, 0) != 0)
         luaL_error(L, "expected a Lua chunk");
@@ -48,7 +60,7 @@ static void execute(lua_State *L, void *data) {
         singlestep(L);
     } while (g->gcstate != 0);
     setthreshold(g);
-    long long start = clock_ns();
+    start = clock_ns();
     luaV_execute(L, 1);
     long long end = clock_ns();
     if (start < 0 || end < start)
@@ -57,16 +69,22 @@ static void execute(lua_State *L, void *data) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 3)
+    if (argc != 3 && argc != 4)
         return 2;
     lua_State *L = luaL_newstate();
     if (!L)
         return 1;
     luaL_openlibs(L);
     luaL_register(L, "bit", bitlib);
-    lua_createtable(L, 0, 1);
+    lua_pushcfunction(L, bench_elapsed);
+    lua_setglobal(L, "bench_elapsed");
+    lua_createtable(L, argc - 3, 1);
     lua_pushstring(L, argv[2]);
     lua_rawseti(L, -2, 0);
+    if (argc == 4) {
+        lua_pushstring(L, argv[3]);
+        lua_rawseti(L, -2, 1);
+    }
     lua_setglobal(L, "arg");
     int status = luaL_loadfile(L, argv[2]);
     if (!status) {
@@ -75,8 +93,11 @@ int main(int argc, char **argv) {
         else {
             long long elapsed;
             status = luaD_pcall(L, execute, &elapsed, savestack(L, L->top - 1), 0);
-            if (!status)
+            if (!status) {
                 fprintf(stderr, "C VM: %lld ns\n", elapsed);
+                if (rounds > 0 && elapsed > 0)
+                    fprintf(stderr, "%.0f rounds, %.1f rounds/s\n", rounds, rounds * 1e9 / elapsed);
+            }
         }
     }
     if (status)

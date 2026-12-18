@@ -6,8 +6,18 @@ set -eu
 ulimit -d "${RIVR_MEMLIMIT:-2097152}"
 limit=${RIVR_TIMEOUT:-300}
 dir=$1/minilua-reference
-runner=$2
+shift
 script=tests/minilua/bench.lua
+ms=${BENCH_MS:-5000}
+case "$ms" in
+    *[!0-9]*|0*) echo "invalid BENCH_MS: $ms" >&2; exit 2 ;;
+esac
+if [ "$1" = --target ]; then
+    shift
+    exec timeout "$limit" "$@" --time "$script" "$ms"
+fi
+runner=$1
+half=$(LC_ALL=C awk -v ms="$ms" 'BEGIN { printf "%.1f", ms / 2 }')
 rev=b82d612fe6d4d9901e63cb9fb9d7ddd201b03180
 digest=339c4f324da933ed2fe7439896af7ec6ccb8f159686f972cdb53a240cfd17fc3
 mkdir -p "$dir"
@@ -29,6 +39,6 @@ timeout "$limit" "$work/reference" --dump-bytecode "$script" > "$work/c.dump"
 timeout "$limit" "$runner" --dump-bytecode "$script" > "$work/rivr.dump"
 diff -u "$work/c.dump" "$work/rivr.dump"
 printf 'MiniLua bytecode and constants match\n'
-timeout "$limit" ${PIN:+taskset -c "$PIN"} "$work/reference" --time "$script"
+timeout "$limit" ${PIN:+taskset -c "$PIN"} "$work/reference" --time "$script" "$half"
 printf 'rivr ' >&2
-timeout "$limit" ${PIN:+taskset -c "$PIN"} "$runner" --time "$script"
+timeout "$limit" ${PIN:+taskset -c "$PIN"} "$runner" --time "$script" "$half"

@@ -10,6 +10,12 @@ assert(2 ^ 3 ^ 2 == 512 and -2 ^ 2 == -4 and 2 ^ -2 == 0.25)
 assert(-7 % 3 == 2 and 7 % -3 == -2 and " 2.5 " * 2 == 5)
 assert(tonumber("0xff") == 255 and tonumber("bad") == nil)
 assert(0xe+1 == 15 and .5e+1 == 5 and 1e-4 < .001 and 3.3 == 33 / 10)
+local n, text = 12, "3"
+n = n + 6
+n = 36 - n
+n = n * text
+n = n / 2
+assert(n == 27 and text + n == 30 and text ^ 2 == 9 and n % "5" == 2)
 local zero = 0
 assert((0 / 0) ~= (0 / 0) and 1 / -zero < 0 and not ((0 / 0) <= 0))
 assert(#"a\000b" == 3 and "a\000b" > "a\000a")

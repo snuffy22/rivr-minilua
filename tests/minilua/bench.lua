@@ -9,18 +9,26 @@ local function accumulator(bias)
     end
 end
 
-local checksum = 0
-for round = 1, 2000 do
-    local rows = {}
-    local step = accumulator(round % 7)
-    for i = 1, 128 do
-        rows[i] = {value = i, triple = 3 * i}
+-- Seven rounds cover every bias. The i-th call gives 2*i*(i+1) + i*bias.
+local budget = tonumber(arg[1])
+local rounds = 0
+local remaining = 0
+repeat
+    local checksum = 0
+    for round = 1, 7 do
+        local rows = {}
+        local step = accumulator(round % 7)
+        for i = 1, 128 do
+            rows[i] = {value = i, triple = 3 * i}
+        end
+        for i, row in ipairs(rows) do
+            checksum = checksum + step(row.value + row.triple)
+        end
     end
-    for i, row in ipairs(rows) do
-        checksum = checksum + step(row.value + row.triple)
+    assert(checksum == 10190656, checksum)
+    rounds = rounds + 7
+    if budget then
+        remaining = budget - bench_elapsed(rounds)
     end
-end
-
--- The i-th call gives 2*i*(i+1) + i*bias.
--- Sum over i, then over rounds (the 2000 remainders sum to 6000).
-assert(checksum == 2911616000, checksum)
+    local done = remaining <= 0
+until done

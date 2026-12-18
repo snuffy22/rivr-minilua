@@ -28,13 +28,6 @@ fn bool read_source(*u8 file, *String source) {
     }
 }
 
-fn i64 clock_ns() {
-    i64 sec, ns;
-    if (clock_gettime(CLOCK_MONOTONIC, &sec, &ns) < 0)
-        return -1;
-    sec * 1000000000 + ns
-}
-
 fn dump_code(*Proto p) {
     printf("function %d %d %d %d %d %d %d\n", p.params, p.vararg as isize, p.capture_count, p.slots,
         p.code_count, p.constant_count, p.child_count);
@@ -105,12 +98,12 @@ fn isize main(isize argc, **u8 argv) {
     }
 
     VM vm;
-    if !prepare(&vm, &heap, proto, argc - first, &argv[first]) {
+    if !prepare(&vm, &heap, proto, argc - first, &argv[first], timed) {
         report(&vm.error, file);
         return 1;
     }
     isize initial_collections = heap.collections;
-    i64 start = if (timed) clock_ns() else -1;
+    vm.start_ns = if (timed) clock_ns() else -1;
     bool ok = run(&vm);
     i64 end_ns = if (timed) clock_ns() else -1;
     if !ok {
@@ -118,12 +111,16 @@ fn isize main(isize argc, **u8 argv) {
         return 1;
     }
     if timed {
-        if start < 0 || end_ns < start {
+        if vm.start_ns < 0 || end_ns < vm.start_ns {
             fprintf(stderr, "minilua: monotonic clock unavailable\n");
             return 1;
         }
-        fprintf(stderr, "VM: %d ns (%d collections)\n", end_ns - start,
+        i64 elapsed = end_ns - vm.start_ns;
+        fprintf(stderr, "VM: %d ns (%d collections)\n", elapsed,
             heap.collections - initial_collections);
+        if (vm.rounds > 0.0 && elapsed > 0)
+            fprintf(stderr, "%.0f rounds, %.1f rounds/s\n", vm.rounds,
+                vm.rounds * 1e9 / (elapsed as f64));
     }
     0
 }

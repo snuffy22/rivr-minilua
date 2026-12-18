@@ -36,9 +36,15 @@ Licensed under the GNU General Public License, version 2 ([COPYING](COPYING)).
 `make minilua` builds a standalone Lua 5.1 subset interpreter written in
 rivr. Run a source file with `build/minilua file.lua`. On the host,
 `make bench-minilua` compares register bytecode and constants with the
-pinned C MiniLua, then times both VMs over the same script. The
+pinned C MiniLua, then splits a five-second wall-time budget equally
+between the two VMs and reports rounds per second. Set `BENCH_MS` to
+change the combined budget in milliseconds. The
 [MiniLua example](examples/minilua/README.md) describes the supported
 subset, tests, timing boundaries and runtime differences.
+
+The VM handles pairs of numbers directly during arithmetic dispatch.
+String operands use the conversion path. Only an error needs to record
+the instruction position for diagnostics.
 
 Under register pressure the shared allocator compares the cost of
 saving a value around calls with spilling it or evicting other values.
@@ -46,8 +52,8 @@ It can also rebuild an indexed address at less frequent uses to free
 a register for a loop invariant. On x86-64 this keeps MiniLua's prototype
 pointer in a register. `make test-minilua` checks that the common decode
 block has no stack accesses. Values saved around separate calls reuse
-stack slots of the same size and alignment. MiniLua's `run` needs only
-three such slots, bringing its x86-64 frame down from 344 to 312 bytes.
+stack slots of the same size and alignment. This originally reduced
+the x86-64 frame of MiniLua's `run` from 344 to 312 bytes.
 The [compiler findings](examples/minilua/README.md#rivr-compiler-findings)
 list the allocator changes and a PowerPC fix found during testing.
 
