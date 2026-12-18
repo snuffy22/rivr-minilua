@@ -81,18 +81,28 @@ with Lua 5.1 or the C MiniLua. The rivr-only checks exercise cyclic
 garbage, live roots, script arguments, output and error exits. Run the
 reference comparisons with `MINILUA_REFERENCE=/path/to/minilua make test-minilua`.
 
-`tests/minilua/bench.lua` creates 420,000 tables of 128 records, walks them
-with `ipairs` and calls a closure with mutable state for every record.
-It checks the result against 611,439,360,000. After call `i` in one round
-the closure has accumulated `2*i*(i+1) + i*bias`. Summing over `i` and
-using the sum 1,260,000 for the round biases gives the expected checksum.
+`make bench-minilua` splits a five-second wall-time budget equally between
+the C and rivr VMs. Set `BENCH_MS` to a positive integer to change the total
+in milliseconds. A cross build runs just the target VM for the full budget.
+Compare rounds per second, since each VM completes as much work as it can
+in its allotted time.
+
+Each round of `tests/minilua/bench.lua` creates a table of 128 records,
+walks it with `ipairs` and calls a closure with mutable state for every
+record. After call `i` the closure has accumulated `2*i*(i+1) + i*bias`.
+Seven rounds cover all biases from 0 through 6 and must sum to 10,190,656.
+After each group the script checks the sum and calls `bench_elapsed(rounds)`
+to report progress and read the elapsed milliseconds. This function is
+available under `--time`. The VM stops at the first group boundary at or
+after its deadline. Running the script without a budget argument checks
+just one group.
 
 `make bench-minilua` downloads the pinned C file into the build tree on
 first use, checks its SHA-256 and builds the timing wrapper with
 `$CC -O2 -ffp-contract=off`. Set `MINILUA_C=/path/to/minilua.c` for an
 offline copy. The rivr build uses the same optimization and contraction
-settings. Set `PIN` to run both on one logical CPU. A cross build with
-`MINILUA_TARGET` runs only the target VM.
+settings. Set `PIN` to run both on one logical CPU. Use `MINILUA_TARGET`
+for a cross build.
 
 Before timing, the host benchmark compares `--dump-bytecode` output for
 every prototype in the workload, including register counts, instructions,

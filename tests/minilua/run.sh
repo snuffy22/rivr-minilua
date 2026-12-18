@@ -31,6 +31,9 @@ timeout "$limit" "$@" tests/minilua/semantics.lua first second
 printf 'ok\t42\ttrue\n' > "$out/gc.expect"
 timeout "$limit" "$@" tests/minilua/gc.lua first second > "$out/gc.out"
 cmp "$out/gc.expect" "$out/gc.out"
+# A zero deadline still completes and checks one full bias cycle.
+timeout "$limit" "$@" --time tests/minilua/bench.lua 0 2> "$out/bench.log"
+grep -q '^7 rounds, .* rounds/s$' "$out/bench.log" || { cat "$out/bench.log" >&2; exit 1; }
 if [ -n "${MINILUA_REFERENCE:-}" ]; then
     timeout "$limit" "$MINILUA_REFERENCE" tests/minilua/semantics.lua first second
     timeout "$limit" "$MINILUA_REFERENCE" tests/minilua/bench.lua

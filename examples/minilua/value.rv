@@ -9,7 +9,7 @@ import math;
 pub enum Kind { Nil, Boolean, Number, Text, Table, Closure, Native, Dead }
 pub enum ObjectKind { Text, Table, Cell, Closure, Native, Proto }
 pub enum Native { Assert, Error, Type, ToNumber, ToString, Print, Next, Pairs, IPairs, INext,
-        RawGet, RawSet, Unpack, Collect }
+        RawGet, RawSet, Unpack, Collect, BenchElapsed }
 
 // Lua 5.1 instruction layout (lopcodes.h), including the register/constant bit.
 pub enum Op {

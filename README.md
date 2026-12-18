@@ -36,7 +36,9 @@ Licensed under the GNU General Public License, version 2 ([COPYING](COPYING)).
 `make minilua` builds a standalone Lua 5.1 subset interpreter written in
 rivr. Run a source file with `build/minilua file.lua`. On the host,
 `make bench-minilua` compares register bytecode and constants with the
-pinned C MiniLua, then times 420,000 rounds of the same script. The
+pinned C MiniLua, then splits a five-second wall-time budget equally
+between the two VMs and reports rounds per second. Set `BENCH_MS` to
+change the combined budget in milliseconds. The
 [MiniLua example](examples/minilua/README.md) describes the supported
 subset, tests, timing boundaries and runtime differences.
 

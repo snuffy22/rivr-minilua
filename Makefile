@@ -52,8 +52,7 @@ bench-minilua: $(MINILUA)
 ifeq ($(MINILUA_TARGET),)
 	CC="$(CC)" PIN="$(PIN)" sh tests/minilua/bench.sh $(BUILD) $(MINILUA)
 else
-	ulimit -d $${RIVR_MEMLIMIT:-2097152} && timeout $${RIVR_TIMEOUT:-300} \
-		$(MINILUA_RUN) $(MINILUA) --time tests/minilua/bench.lua
+	sh tests/minilua/bench.sh $(BUILD) --target $(MINILUA_RUN) $(MINILUA)
 endif
 
 # the math library's errors in ulps against the host's libm (TARGET=i386: x87)

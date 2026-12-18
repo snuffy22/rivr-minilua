@@ -9,6 +9,7 @@ import std.fmt;
 import std.io;
 import std.string;
 import std.vector;
+import std.sys;
 
 const isize MIN_STACK = 20;
 
@@ -26,6 +27,8 @@ pub struct VM {
     Vec<Frame> frames;
     Vec<Value> stack;
     *Cell open_cells;
+    i64 start_ns;
+    f64 rounds;
 }
 
 fn ensure(*VM vm, isize end) {
@@ -336,6 +339,13 @@ fn bool unpack(*VM vm, Value t, Value first, Value last) {
     true
 }
 
+pub fn i64 clock_ns() {
+    i64 sec, ns;
+    if (clock_gettime(CLOCK_MONOTONIC, &sec, &ns) < 0)
+        return -1;
+    sec * 1000000000 + ns
+}
+
 fn bool native_call(*VM vm, *NativeClosure closure, isize base, isize n) {
     Native id = closure.id;
     Value a = argument(vm, base, n, 0), b = argument(vm, base, n, 1);
@@ -378,6 +388,15 @@ fn bool native_call(*VM vm, *NativeClosure closure, isize base, isize n) {
         }
         if (!write_all(stdout, "\n", 1))
             return runtime_error(vm, "cannot write stdout");
+        return true;
+    case Native.BenchElapsed:
+        i64 now = clock_ns();
+        if (vm.start_ns < 0 || now < vm.start_ns)
+            return runtime_error(vm, "monotonic clock unavailable");
+        if (a.kind != Kind.Number)
+            return runtime_error(vm, "round count expected");
+        vm.rounds = a.data.num;
+        push(vm, number((now - vm.start_ns) as f64 / 1000000.0));
         return true;
     case Native.Collect:
         if a.kind == Kind.Text && text_bytes(a).eq_c("count") {
@@ -800,7 +819,7 @@ fn bool global(*VM vm, *u8 name, Value v) {
     !vm.heap.oom && store(vm.heap, vm.globals, key, v)
 }
 
-pub fn bool prepare(*VM vm, *Heap h, *Proto proto, isize n, **u8 args) {
+pub fn bool prepare(*VM vm, *Heap h, *Proto proto, isize n, **u8 args, bool timed) {
     vm.heap = h;
     ensure(vm, 2 * MIN_STACK + 5);
     vm.globals = new_table(h, 0, 0);
@@ -815,6 +834,8 @@ pub fn bool prepare(*VM vm, *Heap h, *Proto proto, isize n, **u8 args) {
     for (isize i = 0; i < countof(BUILTINS); i += 1)
         if (!global(vm, BUILTINS[i].name, native_value(h, BUILTINS[i].id)))
             return runtime_error(vm, "out of memory");
+    if (timed && !global(vm, "bench_elapsed", native_value(h, Native.BenchElapsed)))
+        return runtime_error(vm, "out of memory");
     push(vm, object_value(Kind.Closure, &main.header));
     for (isize i = 0; i < n; i += 1) {
         Value v = make_text(h, Str(args[i]));
