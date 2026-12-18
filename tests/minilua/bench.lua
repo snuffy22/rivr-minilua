@@ -10,7 +10,7 @@ local function accumulator(bias)
 end
 
 local checksum = 0
-for round = 1, 2000 do
+for round = 1, 420000 do
     local rows = {}
     local step = accumulator(round % 7)
     for i = 1, 128 do
@@ -22,5 +22,5 @@ for round = 1, 2000 do
 end
 
 -- The i-th call gives 2*i*(i+1) + i*bias.
--- Sum over i, then over rounds (the 2000 remainders sum to 6000).
-assert(checksum == 2911616000, checksum)
+-- Sum over i, then over rounds (the 420000 remainders sum to 1260000).
+assert(checksum == 611439360000, checksum)

@@ -273,22 +273,7 @@ fn Value compare(*VM vm, Op op, Value a, Value b) {
     boolean(a.data.num <= b.data.num)
 }
 
-// The C VM expands arith_op once per opcode.
-inline fn Value arithmetic(*VM vm, Op op, Value a, Value b) {
-    f64 x, y;
-    if a.kind == Kind.Number && b.kind == Kind.Number {
-        x = a.data.num;
-        y = b.data.num;
-    } else {
-        f64 left, bool x_ok = as_number(a);
-        f64 right, bool y_ok = as_number(b);
-        if !x_ok || !y_ok {
-            runtime_error(vm, "attempt to perform arithmetic on a non-number value");
-            return nil();
-        }
-        x = left;
-        y = right;
-    }
+inline fn Value numeric(Op op, f64 x, f64 y) {
     switch op {
     case Op.Add:
         return number(x + y);
@@ -303,6 +288,26 @@ inline fn Value arithmetic(*VM vm, Op op, Value a, Value b) {
     default:
         return number(pow(x, y));
     }
+}
+
+fn bool convert_arithmetic(Op op, *Value dst, *Value a, *Value b) {
+    f64 x, bool x_ok = as_number(*a);
+    f64 y, bool y_ok = as_number(*b);
+    if (!x_ok || !y_ok)
+        return false;
+    *dst = numeric(op, x, y);
+    true
+}
+
+inline fn bool arithmetic(*VM vm, *Frame f, isize pc, Op op, *Value dst, *Value a, *Value b) {
+    if a.kind == Kind.Number && b.kind == Kind.Number {
+        *dst = numeric(op, a.data.num, b.data.num);
+        return true;
+    }
+    if (convert_arithmetic(op, dst, a, b))
+        return true;
+    f.pc = pc;
+    runtime_error(vm, "attempt to perform arithmetic on a non-number value")
 }
 
 fn Value argument(*VM vm, isize base, isize n, isize i) {
@@ -726,29 +731,35 @@ pub fn bool run(*VM vm) {
                 check_gc(vm);
                 break;
             case Op.Add:
-                f.pc = pc;
-                *ra = arithmetic(vm, Op.Add, *rk(base, constants, b), *rk(base, constants, k));
-                break;
+                if (!arithmetic(vm, f, pc, Op.Add, ra, rk(base, constants, b),
+                        rk(base, constants, k)))
+                    return false;
+                continue;
             case Op.Sub:
-                f.pc = pc;
-                *ra = arithmetic(vm, Op.Sub, *rk(base, constants, b), *rk(base, constants, k));
-                break;
+                if (!arithmetic(vm, f, pc, Op.Sub, ra, rk(base, constants, b),
+                        rk(base, constants, k)))
+                    return false;
+                continue;
             case Op.Mul:
-                f.pc = pc;
-                *ra = arithmetic(vm, Op.Mul, *rk(base, constants, b), *rk(base, constants, k));
-                break;
+                if (!arithmetic(vm, f, pc, Op.Mul, ra, rk(base, constants, b),
+                        rk(base, constants, k)))
+                    return false;
+                continue;
             case Op.Div:
-                f.pc = pc;
-                *ra = arithmetic(vm, Op.Div, *rk(base, constants, b), *rk(base, constants, k));
-                break;
+                if (!arithmetic(vm, f, pc, Op.Div, ra, rk(base, constants, b),
+                        rk(base, constants, k)))
+                    return false;
+                continue;
             case Op.Mod:
-                f.pc = pc;
-                *ra = arithmetic(vm, Op.Mod, *rk(base, constants, b), *rk(base, constants, k));
-                break;
+                if (!arithmetic(vm, f, pc, Op.Mod, ra, rk(base, constants, b),
+                        rk(base, constants, k)))
+                    return false;
+                continue;
             case Op.Pow:
-                f.pc = pc;
-                *ra = arithmetic(vm, Op.Pow, *rk(base, constants, b), *rk(base, constants, k));
-                break;
+                if (!arithmetic(vm, f, pc, Op.Pow, ra, rk(base, constants, b),
+                        rk(base, constants, k)))
+                    return false;
+                continue;
             }
             if (vm.error.message != null)
                 return false;

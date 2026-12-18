@@ -81,11 +81,11 @@ with Lua 5.1 or the C MiniLua. The rivr-only checks exercise cyclic
 garbage, live roots, script arguments, output and error exits. Run the
 reference comparisons with `MINILUA_REFERENCE=/path/to/minilua make test-minilua`.
 
-`tests/minilua/bench.lua` creates 2,000 tables of 128 records, walks them
+`tests/minilua/bench.lua` creates 420,000 tables of 128 records, walks them
 with `ipairs` and calls a closure with mutable state for every record.
-It checks the result against 2,911,616,000. After call `i` in one round
+It checks the result against 611,439,360,000. After call `i` in one round
 the closure has accumulated `2*i*(i+1) + i*bias`. Summing over `i` and
-using the sum 6,000 for the round biases gives the expected checksum.
+using the sum 1,260,000 for the round biases gives the expected checksum.
 
 `make bench-minilua` downloads the pinned C file into the build tree on
 first use, checks its SHA-256 and builds the timing wrapper with
@@ -106,7 +106,8 @@ The port uses rivr's allocator and a smaller set of built-ins. The C runner
 opens its original libraries and uses libc allocation. Live heap sizes
 and collection counts can therefore differ even with identical bytecode.
 
-On a Ryzen 9 7950X virtual CPU pinned to logical CPU 2, both compilers
+The earlier 2,000-round measurements below used a Ryzen 9 7950X virtual
+CPU pinned to logical CPU 2. Both compilers
 targeted baseline x86-64 (SSE2) at `-O2 -ffp-contract=off`. Each row
 records one execution per VM.
 
